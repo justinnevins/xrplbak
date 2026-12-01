@@ -61,6 +61,10 @@ func (f File) Complete() bool {
 type Plan struct {
 	Files []File
 	Todo  []string
+	// ConfigPath is the first file the manifest lists, which backup
+	// always writes as the config. --write places the other files
+	// relative to its folder.
+	ConfigPath string
 }
 
 // Build merges entries. bundle may be nil when the operator has no bundle.
@@ -124,6 +128,9 @@ func Build(m *manifest.Manifest, onchain, bundle []container.Entry) (*Plan, erro
 		byPath[e.Path] = &File{Path: e.Path, Mode: e.Mode, Data: e.Data, Source: "bundle"}
 	}
 	p := &Plan{}
+	if len(m.Files) > 0 {
+		p.ConfigPath = m.Files[0].Path
+	}
 	for _, mf := range m.Files {
 		f, ok := byPath[mf.Path]
 		if !ok {
@@ -383,8 +390,75 @@ func (w *placed) add(dst, path string) error {
 	return nil
 }
 
-// WriteTarget writes files under targetDir keeping their basenames. It
-// refuses to overwrite unless force is set and never writes under /var/lib.
+// configDir is the folder of the config file in POSIX form, or "" when
+// the plan has no config or the config sits at the root.
+func (p *Plan) configDir() string {
+	if p.ConfigPath == "" {
+		return ""
+	}
+	d := path.Dir(path.Clean(filepath.ToSlash(p.ConfigPath)))
+	if d == "/" || d == "." {
+		return ""
+	}
+	return d
+}
+
+// targetRel is where --write puts a backed-up file, relative to the
+// target, in POSIX form. A file under the config's folder keeps its place
+// relative to the config, so a [validators_file] such as vl/validators.txt
+// lands where the restored config names it (F-113). Any other file keeps
+// only its basename; outside reports whether that happened to a file that
+// was not beside the config.
+func (p *Plan) targetRel(stored string) (rel string, outside bool) {
+	clean := path.Clean(filepath.ToSlash(stored))
+	dir := p.configDir()
+	if dir != "" && strings.HasPrefix(clean, dir+"/") {
+		return strings.TrimPrefix(clean, dir+"/"), false
+	}
+	return path.Base(clean), dir != "" && path.Dir(clean) != dir
+}
+
+// PlacementNotes names each file --write puts at the target root although
+// it was not beside the config, so the operator can move it back.
+func (p *Plan) PlacementNotes() []string {
+	var notes []string
+	for _, f := range p.Files {
+		if rel, outside := p.targetRel(f.Path); outside {
+			notes = append(notes, fmt.Sprintf("%s was outside the config folder %s, so it was written to the target as %s. Put it back where the restored config expects it before starting xrpld", f.Path, p.configDir(), rel))
+		}
+	}
+	return notes
+}
+
+// checkDirs refuses when a folder between abs and dst exists as anything
+// but a real folder: a link there would carry the write outside abs.
+func checkDirs(abs, dst string) error {
+	rel, err := filepath.Rel(abs, filepath.Dir(dst))
+	if err != nil || rel == "." {
+		return err
+	}
+	cur := abs
+	for _, part := range strings.Split(rel, string(filepath.Separator)) {
+		cur = filepath.Join(cur, part)
+		st, err := os.Lstat(cur)
+		if err != nil {
+			return nil // missing: created by the write
+		}
+		if st.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("%s is a symlink; restore into a target without links, or remove the link", cur)
+		}
+		if !st.IsDir() {
+			return fmt.Errorf("%s exists and is not a folder", cur)
+		}
+	}
+	return nil
+}
+
+// WriteTarget writes files under targetDir: the config at the root, files
+// under the config's folder at the same place relative to it, any other
+// file by its basename (see PlacementNotes). It refuses to overwrite
+// unless force is set and never writes under /var/lib. Every check runs
+// before the first write.
 func (p *Plan) WriteTarget(targetDir string, force bool) ([]string, error) {
 	abs, err := filepath.Abs(targetDir)
 	if err != nil {
@@ -395,19 +469,24 @@ func (p *Plan) WriteTarget(targetDir string, force bool) ([]string, error) {
 	}
 	var written []string
 	seen := map[string]string{}
-	for _, f := range p.Files {
+	dsts := make([]string, len(p.Files))
+	for i, f := range p.Files {
 		if err := checkPath(f.Path); err != nil {
 			return nil, err
 		}
-		base := filepath.Base(filepath.Clean(f.Path))
-		if first, dup := seen[base]; dup {
-			return nil, fmt.Errorf("%s and %s would land on the same name %s in %s; restore them by hand from the dry-run directory", first, f.Path, base, abs)
+		rel, _ := p.targetRel(f.Path)
+		if first, dup := seen[rel]; dup {
+			return nil, fmt.Errorf("%s and %s would land on the same name %s in %s; restore them by hand from the dry-run directory", first, f.Path, rel, abs)
 		}
-		seen[base] = f.Path
-		if err := hostKeeps(base); err != nil {
+		seen[rel] = f.Path
+		if err := hostKeeps(rel); err != nil {
 			return nil, err
 		}
-		dst := filepath.Join(abs, base)
+		dst := filepath.Join(abs, filepath.FromSlash(rel))
+		dsts[i] = dst
+		if err := checkDirs(abs, dst); err != nil {
+			return nil, err
+		}
 		st, err := os.Lstat(dst)
 		if err != nil {
 			continue
@@ -426,9 +505,12 @@ func (p *Plan) WriteTarget(targetDir string, force bool) ([]string, error) {
 		}
 	}
 	var done placed
-	for _, f := range p.Files {
-		dst := filepath.Join(abs, filepath.Base(f.Path))
+	for i, f := range p.Files {
+		dst := dsts[i]
 		if err := done.clash(dst, f.Path); err != nil {
+			return written, err
+		}
+		if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
 			return written, err
 		}
 		if err := writeFile(dst, f); err != nil {

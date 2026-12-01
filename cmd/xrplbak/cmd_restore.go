@@ -481,6 +481,9 @@ func restoreWrite(plan *restore.Plan, target string, force, yes bool) error {
 	}
 	hr("Written")
 	fmt.Fprintln(stdout, "  "+strings.Join(written, "\n  "))
+	for _, n := range plan.PlacementNotes() {
+		fmt.Fprintln(stdout, "  NOTE: "+n)
+	}
 	fmt.Fprintln(stdout, ownerNoteFor(runtime.GOOS))
 	return nil
 }
