@@ -492,10 +492,10 @@ func restoreWrite(plan *restore.Plan, target string, force, yes bool) error {
 // file's mode, not its owner or group, so the files belong to whoever ran
 // restore. xrpld usually runs as its own user and stops at start if it
 // cannot read its config; a plain chmod 0640 on a root-owned file does that.
-const ownerNote = `  owner:     a backup keeps each file's mode, not its owner or group. These files belong
-             to the user who ran restore. Before starting xrpld, give the user it runs as
-             read access (find it with: systemctl show -p User <service>). See
-             docs/restore-ceremony.md step 9.`
+const ownerNote = `  owner:     a backup keeps each file's mode, not its owner or group. These files, and
+             any subfolder restore made for them (mode 0750), belong to the user who ran
+             restore. Before starting xrpld, give the user it runs as read access (find it
+             with: systemctl show -p User <service>). See docs/restore-ceremony.md step 9.`
 
 // ownerNoteWindows replaces ownerNote on Windows, which keeps no Unix
 // mode: a restore there is a drill, or a recovery whose files still have

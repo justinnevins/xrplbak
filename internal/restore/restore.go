@@ -510,7 +510,9 @@ func (p *Plan) WriteTarget(targetDir string, force bool) ([]string, error) {
 		if err := done.clash(dst, f.Path); err != nil {
 			return written, err
 		}
-		if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+		// 0750, like the files' own modes kept private: the operator
+		// gives xrpld's group access in the same step as the files.
+		if err := os.MkdirAll(filepath.Dir(dst), 0o750); err != nil {
 			return written, err
 		}
 		if err := writeFile(dst, f); err != nil {
