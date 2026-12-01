@@ -462,8 +462,12 @@ func TestAdversarialCorpus(t *testing.T) {
 		{
 			name: "write when two backup files share a basename",
 			setup: func(w *world) []string {
-				// validators.txt content stored under a second path named xrpld.cfg.
-				sub := filepath.Join(w.dir, "sub")
+				// validators.txt content stored under a second path named
+				// xrpld.cfg, outside the config's folder: --write places such
+				// a file by its basename, so the two clash. (Under the
+				// config's folder it keeps its subfolder since F-113 and
+				// no longer clashes.)
+				sub := filepath.Join(filepath.Dir(w.dir), "outside")
 				must(w.t, os.MkdirAll(sub, 0o700))
 				alt := filepath.Join(sub, "xrpld.cfg")
 				val, _ := os.ReadFile(w.valPath)

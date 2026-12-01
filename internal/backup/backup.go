@@ -239,7 +239,7 @@ func packInputs(in *inputs) (*packed, error) {
 		return nil, err
 	}
 	if len(pk.pieces) > chunk.MaxChunks {
-		return nil, fmt.Errorf("on-chain config needs %d chunks; the limit is %d (%d bytes). Move large stanzas to the bundle with --bundle-stanza, or shorten the config", len(pk.pieces), chunk.MaxChunks, chunk.MaxChunks*container.BlockLen)
+		return nil, fmt.Errorf("on-chain config needs %d chunks; the limit is %d (%d bytes). Shorten the config or the validators file; comments already go to the bundle unless --comments=onchain", len(pk.pieces), chunk.MaxChunks, chunk.MaxChunks*container.BlockLen)
 	}
 	return &pk, nil
 }

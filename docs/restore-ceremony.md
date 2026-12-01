@@ -18,9 +18,9 @@ Print this. Keep it with the recovery words.
 4. Read the Files block. `complete` means the bytes match the original. `PARTIAL` means content is missing from the file (the bundle was missing or only partly present); the "Before starting the server" list says what to re-enter.
 5. Look at the temp directory it printed. Compare with what you expect.
 6. If the old host still exists, stop xrpld there. One validator token must run in one place.
-7. Write: add `--write --target /etc/xrpld` (or the legacy path). Add `--force` only if you mean to overwrite.
+7. Write: add `--write --target /etc/xrpld` (or the legacy path). Add `--force` only if you mean to overwrite. The config goes in the target folder. A file that was in a subfolder of the config's folder, such as `vl/validators.txt`, goes in the same subfolder of the target. A file from anywhere else goes in the target folder under its own name, and a `NOTE` line says where it was, so you can move it back.
 8. If the validator token was not restored, run `validator-keys create_token` with the offline master key, add `[validator_token]`, and update the offline key file's backup.
-9. Set owner and group. Restore keeps each file's mode, not its owner or group, so the files belong to whoever ran restore. Find the user xrpld runs as: `systemctl show -p User xrpld`. Then either `chown` the files to that user and `chmod 0600` the config, or keep them owned by root with `chgrp` to that user's group and `chmod 0640`. Check it without printing anything: `sudo -u <user> test -r /etc/xrpld/xrpld.cfg && echo readable`. xrpld does not start if it cannot read its config. Then start xrpld and check `server_info`.
+9. Set owner and group. Restore keeps each file's mode, not its owner or group, so the files belong to whoever ran restore. Find the user xrpld runs as: `systemctl show -p User xrpld`. Then either `chown` the files to that user and `chmod 0600` the config, or keep them owned by root with `chgrp` to that user's group and `chmod 0640`. If restore made a subfolder for a file (mode 0750), give the subfolder the same owner or group. Check it without printing anything: `sudo -u <user> test -r /etc/xrpld/xrpld.cfg && echo readable`. xrpld does not start if it cannot read its config. Then start xrpld and check `server_info`.
 10. Take a fresh backup from the new host.
 
 ## If something fails

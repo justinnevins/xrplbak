@@ -525,6 +525,8 @@ func lineReason(stanza, line string) string {
 		}
 	} else if notAKey(line) {
 		return "long base64 value"
+	} else if pubKeyStanzas[stanza] && notAPublicKey(line) {
+		return "key-shaped value that is not a public key"
 	}
 	if why := hostReason(stanza, key, line); why != "" {
 		return why
@@ -597,6 +599,39 @@ const maxKeyLen = 66
 func notAKey(line string) bool {
 	for _, run := range reBase64.FindAllString(line, -1) {
 		if len(run) > maxKeyLen || strings.ContainsAny(run, "+/=") {
+			return true
+		}
+	}
+	return false
+}
+
+// pubKeyStanzas hold public keys and nothing else: a node public key in
+// base58 (52 characters, first "n") or a public key in hex (66
+// characters). [amendments] is not one of them: an amendment id is 64 hex.
+var pubKeyStanzas = map[string]bool{"validators": true, "validator_list_keys": true}
+
+var (
+	reHexRun    = regexp.MustCompile(`[0-9A-Fa-f]{64,}`)
+	reBase58Run = regexp.MustCompile(`[1-9A-HJ-NP-Za-km-z]{50,}`)
+	reHexOnly   = regexp.MustCompile(`^[0-9A-Fa-f]+$`)
+)
+
+// notAPublicKey reports a key-length run in a public-key stanza that
+// cannot be a public key: hex that is not 66 long (a 64-hex seed), or a
+// base58 run that is not 52 long starting with "n" (a node private key
+// starts with "p"). Such a line is never what the stanza holds, so it is
+// treated as a secret and moved (F-114).
+func notAPublicKey(line string) bool {
+	for _, run := range reHexRun.FindAllString(line, -1) {
+		if len(run) != 66 {
+			return true
+		}
+	}
+	for _, run := range reBase58Run.FindAllString(line, -1) {
+		if reHexOnly.MatchString(run) {
+			continue // hex, judged above
+		}
+		if len(run) != 52 || run[0] != 'n' {
 			return true
 		}
 	}

@@ -58,6 +58,18 @@ func cmdRedact(args []string) error {
 	if valPath != "" {
 		paths = append(paths, valPath)
 	}
+	if *out != "" {
+		// The previews are named by basename. Two inputs with one name
+		// would leave one preview holding the other's content (F-112).
+		seen := map[string]string{}
+		for _, p := range paths {
+			b := filepath.Base(p)
+			if first, dup := seen[b]; dup {
+				return fail(exitRefused, "%s and %s share the name %s, so their previews in --out would overwrite each other; nothing was written. Run redact without --out to see the split", first, p, b)
+			}
+			seen[b] = p
+		}
+	}
 	for _, p := range paths {
 		raw, err := os.ReadFile(p)
 		if err != nil {
