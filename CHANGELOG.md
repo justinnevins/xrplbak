@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v1.1.10 (2026-12-01)
 
 - Fix: `restore --write` put every file in the target folder by its own name. A `[validators_file]` such as `vl/validators.txt` landed at the top of the target, while the restored config still named `vl/validators.txt`, and the node would not start. Restore reported it complete and said nothing. A file in a subfolder of the config's folder now goes in the same subfolder of the target. A file from outside that folder still goes in the target folder by its own name, and the output adds a `NOTE` line that names where it came from. A symlink on the way to a subfolder is refused, with or without `--force`.
 - Fix: `redact --out` wrote both preview files under one name when the config and the validators file had the same file name, so one preview held the other's content. It now stops before writing anything (exit 3).
