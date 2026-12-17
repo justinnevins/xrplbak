@@ -1,5 +1,12 @@
 # Changelog
 
+## v1.1.11 (2026-12-17)
+
+- Fix: `backup` could start below the newest backup when the server it read from does not keep full history (`online_delete`) or is behind. The DID anchor is ledger state, so such a server returns it, but not the backups it names. The plan restarted at seq 1 or reused the anchored seq, the read-back passed, and a later restore from a full-history server selected the older backup. When the anchor names a backup the server does not show, the plan now continues above the anchor's seq and prints a WARNING that says why.
+- Fix: a key file one epoch behind, with no backup of its own epoch on the ledger, got only the note that older epochs are expected after a rotation, even when the DID anchor names a newer epoch. The plan now warns that a newer key file may exist.
+- Fix: `restore --backup-id` of a backup that a newer tombstone retired restored it with no mention of the tombstone. It now prints a WARNING that names the tombstone.
+- Breaking: `backup --tombstone --submit` refuses (exit 3) when the ledger shows the key file is behind: the DID anchor names a newer epoch, the anchor does not verify with this key, or a backup landed after the newest one this key opens and does not open with it. Such a tombstone ranks below the newer backups, retires none of them, and replaced the newer anchor. Use the newest key file. `--tombstone-anyway` publishes regardless, because someone holding the writer seed could fake these signals to block a real tombstone. A tombstone with the new key after `init --rotate` is not refused.
+
 ## v1.1.10 (2026-12-01)
 
 - Fix: `restore --write` put every file in the target folder by its own name. A `[validators_file]` such as `vl/validators.txt` landed at the top of the target, while the restored config still named `vl/validators.txt`, and the node would not start. Restore reported it complete and said nothing. A file in a subfolder of the config's folder now goes in the same subfolder of the target. A file from outside that folder still goes in the target folder by its own name, and the output adds a `NOTE` line that names where it came from. A symlink on the way to a subfolder is refused, with or without `--force`.
