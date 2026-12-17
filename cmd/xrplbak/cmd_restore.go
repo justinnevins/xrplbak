@@ -349,6 +349,8 @@ func cmdRestore(args []string) error {
 		if cand, err = olderThanTombstone(res, cand); err != nil {
 			return err
 		}
+	} else if *sf.backupID != "" {
+		warnRetired(res, cand)
 	}
 	plan, err := buildRestorePlan(s, res, cand, *bundlePath)
 	if err != nil {
@@ -362,6 +364,19 @@ func cmdRestore(args []string) error {
 		return restoreDryRun(plan)
 	}
 	return restoreWrite(plan, *target, *force, *yes)
+}
+
+// warnRetired speaks up when --backup-id names a real backup that a newer
+// tombstone retired (F-120). The default restore refuses a tombstoned
+// account; naming a backup is the operator's choice, so this warns.
+func warnRetired(res *discover.Result, hit *discover.Candidate) {
+	for _, c := range res.Candidates { // newest first
+		if c.Manifest.Tombstone && manifest.Newer(c.Manifest, hit.Manifest) {
+			fmt.Fprintf(stdout, "  WARNING: backup %s (epoch %d seq %d) was retired by tombstone %s (epoch %d seq %d). Restore it only if you mean to bring retired configuration back.\n",
+				hit.Manifest.BackupID[:16], hit.Manifest.Epoch, hit.Manifest.Seq, c.Manifest.BackupID[:16], c.Manifest.Epoch, c.Manifest.Seq)
+			return
+		}
+	}
 }
 
 // olderThanTombstone takes the newest real backup older than the tombstone

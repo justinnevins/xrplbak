@@ -105,6 +105,7 @@ type backupFlags struct {
 	includes                                multiFlag
 	keyPass, submit, yes, save, noSettings  bool
 	noReadBack, tombstone, deleteAnchor     bool
+	tombstoneAnyway                         bool
 	forceSeq, attestDelegated               bool
 	maxFee                                  uint64
 	feeWait                                 time.Duration
@@ -175,6 +176,7 @@ func parseBackupFlags(args []string) (*backupFlags, error) {
 	fs.BoolVar(&f.noReadBack, "no-readback", false, "with --submit: skip reading the new backup back from the ledger")
 	fs.BoolVar(&f.tombstone, "tombstone", false, "publish a tombstone that marks earlier backups as retired")
 	fs.BoolVar(&f.deleteAnchor, "delete-anchor", false, "with --tombstone only: also delete the DID entry (frees 0.2 XRP)")
+	fs.BoolVar(&f.tombstoneAnyway, "tombstone-anyway", false, "with --tombstone only: publish even when the ledger shows a newer epoch than the key file")
 	fs.BoolVar(&f.forceSeq, "force-seq", false, "submit even when existing backups could not be read (risks a duplicate seq)")
 	fs.StringVar(&f.vpk, "validator-key", "", "validator public key (nHB...) to label this backup with; stored only as a hash inside the ciphertext, for your records, and not checked by verify or restore")
 	fs.StringVar(&f.attest, "attestation", "", "removed in v1.1.6; use --attest")
@@ -219,6 +221,9 @@ func checkBackupFlags(f *backupFlags) error {
 	}
 	if f.deleteAnchor && !f.tombstone {
 		return fail(exitUsage, "--delete-anchor needs --tombstone")
+	}
+	if f.tombstoneAnyway && !f.tombstone {
+		return fail(exitUsage, "--tombstone-anyway needs --tombstone")
 	}
 	if f.tombstone && len(f.includes) > 0 {
 		return fail(exitUsage, "--tombstone stores no files; drop --include")
@@ -382,6 +387,13 @@ func runBackup(f *backupFlags, o backup.Options, att *attestKey, kf *crypto.KeyF
 		}
 		var seqErr error
 		warns, seqErr = bindPlan(&o, client, kf, writer.Address())
+		var stale *staleTombstone
+		if errors.As(seqErr, &stale) {
+			seqErr = nil
+			if f.submit && !f.tombstoneAnyway {
+				return fail(exitRefused, "%s. Nothing was submitted. Use the newest key file (init --rotate keeps the old one as xrplbak.key.epochN), or pass --tombstone-anyway to publish this tombstone regardless", stale.why)
+			}
+		}
 		if f.submit {
 			if errors.Is(seqErr, backup.ErrLastSeq) {
 				// --force-seq would submit seq 1 in the same epoch, which

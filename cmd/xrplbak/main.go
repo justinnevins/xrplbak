@@ -495,7 +495,13 @@ func reportRun(res *discover.Result, source string) {
 // bindPlan applies discovery to a backup plan's sequencing. The error is
 // returned so --submit can refuse to guess a sequence number.
 func bindPlan(o *backup.Options, c xrpl.Client, kf *crypto.KeyFile, account string) ([]string, error) {
-	seq, sup, warns, err := backup.NextSeq(c, kf, account)
+	res, err := discover.Run(c, discover.FileKeys{E: kf.Epoch, Key: kf.Key}, account, kf.Epoch)
+	var seq uint32
+	var sup string
+	var warns []string
+	if err == nil {
+		seq, sup, warns, err = backup.NextSeqFrom(res, kf)
+	}
 	if errors.Is(err, backup.ErrLastSeq) {
 		return []string{err.Error()}, err
 	}
@@ -503,5 +509,17 @@ func bindPlan(o *backup.Options, c xrpl.Client, kf *crypto.KeyFile, account stri
 		return []string{"could not read existing backups (" + err.Error() + "); this plan assumes seq 1"}, err
 	}
 	o.Seq, o.Supersedes = seq, sup
+	if o.Tombstone {
+		if why := backup.StaleTombstone(res, kf); why != "" {
+			return append(warns, why), &staleTombstone{why}
+		}
+	}
 	return warns, nil
 }
+
+// staleTombstone is bindPlan's answer when a tombstone from this key file
+// may retire nothing (F-121). The plan is still bound; the caller decides
+// whether to submit.
+type staleTombstone struct{ why string }
+
+func (e *staleTombstone) Error() string { return e.why }
