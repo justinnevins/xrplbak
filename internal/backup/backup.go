@@ -813,6 +813,11 @@ func NextSeq(c xrpl.Client, key *crypto.KeyFile, account string) (seq uint32, su
 	if err != nil {
 		return 0, "", nil, err
 	}
+	return NextSeqFrom(res, key)
+}
+
+// NextSeqFrom is NextSeq on a discovery result the caller already has.
+func NextSeqFrom(res *discover.Result, key *crypto.KeyFile) (seq uint32, supersedes string, warnings []string, err error) {
 	warns := res.Warnings
 	if res.AnchorMissing != "" {
 		// The anchor authenticated with this key, so its (epoch, seq) is
@@ -850,4 +855,25 @@ func NextSeq(c xrpl.Client, key *crypto.KeyFile, account string) (seq uint32, su
 		return 0, "", warns, ErrLastSeq
 	}
 	return res.Latest.Manifest.Seq + 1, res.Latest.Manifest.BackupID, warns, nil
+}
+
+// StaleTombstone says why a tombstone written with key may retire nothing,
+// or returns "". A tombstone ranks by (epoch, seq) like any backup, so one
+// from an older epoch sits below every backup of a newer one, and it
+// replaces the DID anchor that names them. Each signal here is readable
+// without the newer key, so a writer-seed holder can forge it too: callers
+// refuse with an override, never outright.
+func StaleTombstone(res *discover.Result, key *crypto.KeyFile) string {
+	if a := res.Anchor; a != nil && !res.AnchorOK {
+		if a.Epoch > key.Epoch {
+			return fmt.Sprintf("the DID anchor names epoch %d, newer than this key file (epoch %d). A tombstone from epoch %d ranks below every epoch %d backup, so it would retire none of them, and it would replace that anchor", a.Epoch, key.Epoch, key.Epoch, a.Epoch)
+		}
+		if a.Epoch == key.Epoch {
+			return fmt.Sprintf("the DID anchor claims this key file's epoch (%d) but does not verify with it; someone holding the writer seed may have written it, and the tombstone would replace it", key.Epoch)
+		}
+	}
+	if res.RejectedAfter > 0 {
+		return fmt.Sprintf("%d manifest(s) landed after the newest backup this key file opens and do not open with it. One may be a backup from a newer epoch, which a tombstone from epoch %d would not retire", res.RejectedAfter, key.Epoch)
+	}
+	return ""
 }
