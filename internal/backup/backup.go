@@ -814,7 +814,24 @@ func NextSeq(c xrpl.Client, key *crypto.KeyFile, account string) (seq uint32, su
 		return 0, "", nil, err
 	}
 	warns := res.Warnings
-	if key.Epoch > 0 && res.Latest == nil {
+	if res.AnchorMissing != "" {
+		// The anchor authenticated with this key, so its (epoch, seq) is
+		// this writer's own record of the newest backup. A server that
+		// prunes history, or lags, still returns the anchor but not the
+		// manifest it names. Continue above the anchor: a plan at or below
+		// it would rank under the backup it is meant to supersede.
+		a := res.Anchor
+		if a.Seq == math.MaxUint32 {
+			return 0, "", warns, ErrLastSeq
+		}
+		id := hex.EncodeToString(a.BackupID[:])
+		return a.Seq + 1, id, append(warns, fmt.Sprintf("the DID anchor names backup %s (epoch %d seq %d), but the history this server returned does not show it (the server prunes history or is behind). This backup continues above it at seq %d. To verify or restore later, read from a server with full history, or use the dump file each backup writes", id[:16], a.Epoch, a.Seq, a.Seq+1)), nil
+	}
+	if res.Latest == nil && res.Anchor != nil && res.Anchor.Epoch > key.Epoch {
+		// The anchor's epoch is readable without the key. Anyone holding
+		// the writer seed can write it, so this warns and does not refuse.
+		warns = append(warns, fmt.Sprintf("the DID anchor names epoch %d, newer than this key file (epoch %d). A newer key file may exist: back up with it. This plan writes epoch %d, which restore ranks below every epoch %d backup", res.Anchor.Epoch, key.Epoch, key.Epoch, res.Anchor.Epoch))
+	} else if key.Epoch > 0 && res.Latest == nil {
 		// After a rotation the key file cannot read older epochs. That is
 		// the design, not an attack, so say so instead of alarming.
 		warns = []string{fmt.Sprintf("key file is epoch %d; backups from earlier epochs are not readable with it (expected after a rotation). This backup starts the new epoch at seq 1", key.Epoch)}
