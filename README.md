@@ -86,7 +86,7 @@ xrplbak backup --submit --rpc mainnet --attest          # attest this backup pub
 xrplbak attest-verify --rpc mainnet --account <address>  # anyone: check an attestation
 ```
 
-The config path is found automatically (`/etc/xrpld/xrpld.cfg`, then the legacy rippled paths). The key file is found next to the config or in the working directory. `xrplbak <command> -h` lists every flag.
+The config path is found automatically (`/etc/xrpld/xrpld.cfg`, then the legacy rippled paths). The key file is found next to the config or in the working directory. `backup` looks next to the config first; `verify` and `restore` look in the working directory first, and print the key file they use. `xrplbak <command> -h` lists every flag.
 
 An epoch is one generation of the host key. `init --rotate` starts the next one after a compromise. The recovery words open every epoch.
 

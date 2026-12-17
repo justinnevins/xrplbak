@@ -33,7 +33,7 @@ func addSourceFlags(fs *flag.FlagSet) *sourceFlags {
 		rpcURL:     fs.String("rpc", "", "XRPL JSON-RPC URL, or mainnet / testnet / devnet"),
 		dumpPath:   fs.String("dump", "", "offline dump file written by backup (instead of --rpc)"),
 		account:    fs.String("account", "", "writer account address, from the paper card beside the recovery words (not needed with --key)"),
-		key:        fs.String("key", "", "xrplbak.key path; when present no recovery words are needed"),
+		key:        fs.String("key", "", "path to xrplbak.key (default: ./xrplbak.key, then next to the config). With a key file no recovery words are needed"),
 		keyPass:    fs.Bool("key-passphrase", false, "prompt for the key file passphrase"),
 		wordsFile:  fs.String("words-file", "", "file with the 24 recovery words (default: prompt)"),
 		sharesFile: fs.String("shares-file", "", "file with recovery shares, one per line (default: prompt)"),
@@ -121,6 +121,70 @@ type source struct {
 	hint    uint32
 }
 
+// useKeyFile opens the key file to read with: the one named with --key, else
+// xrplbak.key in the working directory, else the one next to the config this
+// host runs. With none of them, s.keys stays nil and the caller asks for the
+// recovery key.
+func (s *source) useKeyFile(named string, passphrase bool) error {
+	kp, where := named, ""
+	if kp == "" {
+		if kp, where = findSourceKey(); kp == "" {
+			return nil
+		}
+	}
+	kf, err := loadKeyFile(kp, passphrase)
+	if err != nil {
+		if where == "" {
+			return err
+		}
+		// Nobody named this file. xrplbak does not switch to the recovery
+		// key on its own, so say where the file came from and how to get
+		// past it (F-111).
+		hint := "To use the recovery words instead, pass --words-file FILE (or --shares-file FILE)"
+		if where == keyInWorkingDir {
+			hint += ", or run from a directory that has no xrplbak.key"
+		}
+		return fail(exitCode(err), "%v\n  This key file was found %s; it was not named with --key. %s", err, where, hint)
+	}
+	own := sign.EncodeAddress(kf.AccountID[:])
+	if where == keyNextToConfig && s.account != "" && s.account != own {
+		// The operator is reading another account's backup on this host, so
+		// this host's key cannot open it.
+		fmt.Fprintf(stdout, "skipping key file %s: it belongs to %s, not to --account %s\n", kp, own, s.account)
+		return nil
+	}
+	s.keys = discover.FileKeys{E: kf.Epoch, Key: kf.Key}
+	s.hint = kf.Epoch
+	if s.account == "" {
+		s.account = own
+	}
+	fmt.Fprintf(stdout, "using key file %s (epoch %d)\n", kp, kf.Epoch)
+	return nil
+}
+
+// Where findSourceKey found a key file, as its messages say it.
+const (
+	keyInWorkingDir = "in the working directory"
+	keyNextToConfig = "next to the config"
+)
+
+// findSourceKey looks for a key file nobody named: in the working directory,
+// then next to the config. It returns "" when there is none.
+func findSourceKey() (path, where string) {
+	if kp, err := findKeyFile("", ""); err == nil {
+		return kp, keyInWorkingDir
+	}
+	cfgPath, err := findConfig("")
+	if err != nil {
+		return "", ""
+	}
+	kp, err := findKeyFile("", cfgPath)
+	if err != nil {
+		return "", ""
+	}
+	return kp, keyNextToConfig
+}
+
 // resolve turns flags into a client, an account, and keys. A key file is
 // used when one is found or named; otherwise the recovery key is asked for.
 func (sf *sourceFlags) resolve() (*source, error) {
@@ -143,26 +207,8 @@ func (sf *sourceFlags) resolve() (*source, error) {
 	}
 	s := &source{client: c, name: name, account: *sf.account}
 	if *sf.wordsFile == "" && *sf.sharesFile == "" {
-		kp, kerr := findKeyFile(*sf.key, "")
-		if kerr == nil {
-			kf, lerr := loadKeyFile(kp, *sf.keyPass)
-			if lerr != nil {
-				if *sf.key == "" {
-					// Nobody named this file. xrplbak does not switch to the
-					// recovery key on its own, so say where the file came from
-					// and how to get past it (F-111).
-					return nil, fail(exitCode(lerr), "%v\n  This key file was found in the working directory; it was not named with --key. To use the recovery words instead, pass --words-file FILE (or --shares-file FILE), or run from a directory that has no xrplbak.key", lerr)
-				}
-				return nil, lerr
-			}
-			s.keys = discover.FileKeys{E: kf.Epoch, Key: kf.Key}
-			s.hint = kf.Epoch
-			if s.account == "" {
-				s.account = sign.EncodeAddress(kf.AccountID[:])
-			}
-			fmt.Fprintf(stdout, "using key file %s (epoch %d)\n", kp, kf.Epoch)
-		} else if *sf.key != "" {
-			return nil, kerr
+		if err := s.useKeyFile(*sf.key, *sf.keyPass); err != nil {
+			return nil, err
 		}
 	}
 	if s.keys == nil {

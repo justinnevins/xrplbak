@@ -415,7 +415,13 @@ func runBackup(f *backupFlags, o backup.Options, att *attestKey, kf *crypto.KeyF
 			fmt.Fprintln(stdout, "  The delegation must already be on the ledger, or pass --attest-delegation-sig to publish it with this backup.")
 		}
 	}
-	return doDryRun(o, warns, f.out)
+	next := "Re-run with --submit --rpc <mainnet|URL> to write this backup to the ledger."
+	if f.rpcURL != "" && !f.set["rpc"] {
+		// The server came from the settings file. Asking for --rpc again
+		// would invite a different network: a flag beats the file.
+		next = fmt.Sprintf("Re-run with --submit to write this backup to the ledger (server %s, saved in %s).", f.rpcURL, settingsPath)
+	}
+	return doDryRun(o, warns, f.out, next)
 }
 
 func planReport(p *backup.Plan, o backup.Options) {
@@ -461,7 +467,9 @@ func planReport(p *backup.Plan, o backup.Options) {
 	}
 }
 
-func doDryRun(o backup.Options, warns []string, out string) error {
+// doDryRun prints the plan and writes the bundle. next tells the operator how
+// to submit it.
+func doDryRun(o backup.Options, warns []string, out, next string) error {
 	p, err := backup.Build(o)
 	if err != nil {
 		return err
@@ -474,7 +482,7 @@ func doDryRun(o backup.Options, warns []string, out string) error {
 		return err
 	}
 	hr("Dry run")
-	fmt.Fprintln(stdout, "  Nothing was submitted. Re-run with --submit --rpc <mainnet|URL> to write this backup to the ledger.")
+	fmt.Fprintln(stdout, "  Nothing was submitted.", next)
 	return nil
 }
 

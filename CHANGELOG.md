@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Fix: `verify` and `restore` did not look for `xrplbak.key` next to the config, though the README says the key file is found there. With the key in `/etc/xrpld` they asked for the 24 recovery words. They now look in the working directory, then next to the config, and print the key file they use. When `--account` names an account that is not the key file's, the key next to the config is left alone and the words are asked for. When that key file cannot be opened, the run stops and names `--words-file`.
+- Fix: a dry run that took its server from `xrplbak.settings` ended with "Re-run with --submit --rpc <mainnet|URL>". It now says to re-run with `--submit`, and names the saved server.
+
 ## v1.1.11 (2026-12-17)
 
 - Fix: `backup` could start below the newest backup when the server it read from does not keep full history (`online_delete`) or is behind. The DID anchor is ledger state, so such a server returns it, but not the backups it names. The plan restarted at seq 1 or reused the anchored seq, the read-back passed, and a later restore from a full-history server selected the older backup. When the anchor names a backup the server does not show, the plan now continues above the anchor's seq and prints a WARNING that says why.
