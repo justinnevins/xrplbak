@@ -418,6 +418,11 @@ type Submitter struct {
 	// anchorSent is the anchor the batched path built, kept to compare
 	// with the DID entry it reads back.
 	anchorSent []byte
+	// stale and staleDID are what a resumed dump held that this run cannot
+	// use, such as another ledger's transactions. They may be the only copy
+	// of a complete backup, so the file keeps them until the anchor lands.
+	stale    []dump.Tx
+	staleDID *dump.DID
 
 	Client xrpl.Client
 	Writer *sign.Key
@@ -477,8 +482,7 @@ func (s *Submitter) onLedger(hash string) (*xrpl.TxRecord, error) {
 }
 
 // completeManifest reports whether parts hold a whole manifest: every part
-// from 0 to total-1, all naming the same total. It returns part 0, which
-// the anchor names. Counting parts is not enough; part 0 of 2 and part 5
+// from 0 to total-1, all naming the same total. It returns part 0. Counting parts is not enough; part 0 of 2 and part 5
 // of 6 are two parts and no manifest.
 func completeManifest(parts map[uint16]landed) (landed, bool) {
 	first, ok := parts[0]
@@ -502,14 +506,14 @@ func (s *Submitter) Submit(p *Plan) error {
 	if s.Dump.BackupID == "" {
 		s.Dump.BackupID = p.Manifest.BackupID
 	}
-	recorded, manifestParts, err := s.resumeState(p)
+	recorded, reuse, err := s.resumeState(p)
 	if err != nil {
 		return err
 	}
 
 	m := p.Manifest
 	if s.Batch {
-		return s.submitBatched(p, recorded, manifestParts)
+		return s.submitBatched(p, recorded, reuse)
 	}
 	for i := range p.ChunkMemos {
 		if s.reuseChunk(p, recorded, i) {
@@ -524,8 +528,8 @@ func (s *Submitter) Submit(p *Plan) error {
 	var manifestLedger uint32
 	// A complete manifest already on the ledger is reused as is. A partial
 	// one is abandoned: re-sealing it would reuse its nonce.
-	if first, ok := landedManifest(manifestParts); ok {
-		manifestHash, manifestLedger = first.tx.Hash, first.tx.LedgerIndex
+	if reuse != nil {
+		manifestHash, manifestLedger = reuse.TxHash, reuse.Ledger
 		s.Log("manifest already on ledger (tx %s)", manifestHash)
 	}
 	if manifestHash == "" {
@@ -553,53 +557,139 @@ func (s *Submitter) Submit(p *Plan) error {
 	if err != nil {
 		return fmt.Errorf("anchor: %w", err)
 	}
-	s.Dump.DID = &dump.DID{LedgerIndex: ledger, Data: strings.ToUpper(hex.EncodeToString(data))}
-	return s.saveDump()
+	return s.recordAnchor(ledger, data)
 }
 
 // manifestPartsByNonce holds the manifest parts already on the ledger,
 // grouped by nonce.
 type manifestPartsByNonce = map[[crypto.ManifestNonceLen]byte]map[uint16]landed
 
-// resumeState matches chunk ciphertext hashes to already-recorded
-// transactions, and collects manifest parts already on the ledger, grouped
-// by nonce. The dump only says which transactions to ask about. Each one it
-// records for this backup is read back from the ledger being written to,
-// and what it carries is taken from the ledger's answer, never from the
-// dump. A dump carried to another network, written before a reset, or
-// edited to pair a real hash with another memo would otherwise skip chunks
-// that ledger never saw.
-func (s *Submitter) resumeState(p *Plan) (map[string]dump.Tx, manifestPartsByNonce, error) {
+// resumeState rebuilds the dump from the ledger and works out what is left
+// to send. The progress file only says which transactions to ask about.
+// Each one is read back from the ledger being written to, and both what it
+// carries and what the dump keeps are the ledger's answer, never the
+// file's. A file carried to another network, written before a reset, or
+// damaged would otherwise skip chunks that ledger never saw, or end up as
+// an offline restore source that does not restore.
+//
+// It returns the recorded transactions by chunk ciphertext hash, and the
+// manifest already on the ledger when the run can reuse it, or nil.
+func (s *Submitter) resumeState(p *Plan) (map[string]dump.Tx, *discover.Candidate, error) {
 	recorded := map[string]dump.Tx{}
 	manifestParts := manifestPartsByNonce{}
+	var kept, stale []dump.Tx
 	for _, t := range s.Dump.Txs {
-		rec, err := xrpl.ParseTxJSON(t.TxJSON, nil)
-		if err != nil || !carriesBackup(p, rec.Memos) {
-			continue
-		}
 		held, err := s.onLedger(t.Hash)
 		if err != nil {
 			return nil, nil, fmt.Errorf("resume: cannot confirm recorded tx %s on the ledger: %w", t.Hash, err)
 		}
 		if held == nil {
 			s.Log("recorded tx %s is not on this ledger; resending", t.Hash)
+			stale = append(stale, t)
 			continue
 		}
-		if !credit(p, t, held.Memos, recorded, manifestParts) {
+		t = heldTx(t.Hash, held)
+		if !credit(p, t, held.Memos, recorded, manifestParts) && !strings.HasPrefix(held.TxType, "DID") {
 			s.Log("recorded tx %s does not carry this backup's data on the ledger; resending", t.Hash)
+			continue
 		}
+		kept = append(kept, t)
 	}
-	return recorded, manifestParts, nil
+	s.Dump.Txs, s.stale = kept, stale
+	// Every run ends by sending the anchor, which sets this again.
+	s.Dump.DID, s.staleDID = nil, s.Dump.DID
+
+	reuse, err := s.reusableManifest(p, recorded, manifestParts)
+	if err != nil {
+		return nil, nil, err
+	}
+	if reuse == nil {
+		s.dropManifestParts(p)
+	}
+	return recorded, reuse, nil
 }
 
-// carriesBackup reports whether any memo is a chunk or manifest part of p.
-func carriesBackup(p *Plan, memos []codec.Memo) bool {
-	for _, m := range memos {
-		if pl, ok := chunk.Decode(m); ok && pl.BackupID == [16]byte(p.BackupID) {
-			return true
+// heldTx is the dump entry for a transaction as the ledger holds it.
+func heldTx(hash string, held *xrpl.TxRecord) dump.Tx {
+	return dump.Tx{Hash: hash, LedgerIndex: held.LedgerIndex, Result: held.Result, TxJSON: held.Raw}
+}
+
+// reusableManifest returns the complete manifest already on the ledger, or
+// nil when there is none to reuse. A manifest names its chunks by
+// transaction, so it is reusable only with those very transactions: any the
+// dump lacks are fetched from the ledger and added, and when the ledger
+// does not hold one, a new manifest is needed. The batched path refuses
+// instead of fetching.
+func (s *Submitter) reusableManifest(p *Plan, recorded map[string]dump.Tx, manifestParts manifestPartsByNonce) (*discover.Candidate, error) {
+	if !landedManifest(manifestParts) {
+		return nil, nil
+	}
+	// Read the dump the way an offline restore will, so that both settle on
+	// the same manifest when the ledger holds more than one.
+	res, err := discover.Run(&dump.Client{D: s.Dump}, discover.FileKeys{E: s.Key.Epoch, Key: s.Key.Key}, s.Writer.Address(), s.Key.Epoch)
+	if err != nil {
+		return nil, fmt.Errorf("resume: read the recorded manifest: %w", err)
+	}
+	var landed *discover.Candidate
+	for _, c := range res.Candidates {
+		if c.BackupID == [16]byte(p.BackupID) {
+			landed = c
 		}
 	}
-	return false
+	if landed == nil || len(landed.Manifest.OnChain.Chunks) != len(p.ChunkMemos) {
+		return nil, nil
+	}
+	inDump := map[string]bool{}
+	for _, t := range s.Dump.Txs {
+		inDump[strings.ToUpper(t.Hash)] = true
+	}
+	var found []dump.Tx
+	for i, c := range landed.Manifest.OnChain.Chunks {
+		known := inDump[strings.ToUpper(c.TxHash)]
+		if !known && s.Batch {
+			return nil, errors.New("the dump records a complete manifest but not every chunk it names; refusing to guess. Start a new backup")
+		}
+		held, err := s.onLedger(c.TxHash)
+		if err != nil {
+			return nil, fmt.Errorf("resume: cannot confirm chunk %d (tx %s) on the ledger: %w", i+1, c.TxHash, err)
+		}
+		carried := map[string]dump.Tx{}
+		if held != nil {
+			credit(p, heldTx(c.TxHash, held), held.Memos, carried, manifestPartsByNonce{})
+		}
+		sum := p.Manifest.OnChain.Chunks[i].SHA256
+		t, ok := carried[sum]
+		if !ok {
+			s.Log("the manifest on the ledger names tx %s for chunk %d, which is not there; sending a new manifest", c.TxHash, i+1)
+			return nil, nil
+		}
+		recorded[sum] = t
+		if !known {
+			found = append(found, t)
+		}
+	}
+	s.Dump.Txs = append(found, s.Dump.Txs...)
+	return landed, nil
+}
+
+// dropManifestParts takes this backup's manifest parts out of the dump when
+// the run seals a new manifest. An offline restore would otherwise find the
+// abandoned one first.
+func (s *Submitter) dropManifestParts(p *Plan) {
+	var kept []dump.Tx
+	for _, t := range s.Dump.Txs {
+		rec, err := xrpl.ParseTxJSON(t.TxJSON, nil)
+		parts := manifestPartsByNonce{}
+		if err == nil {
+			credit(p, t, rec.Memos, map[string]dump.Tx{}, parts)
+		}
+		if len(parts) == 0 {
+			kept = append(kept, t)
+		} else {
+			s.stale = append(s.stale, t)
+		}
+	}
+	s.Dump.Txs = kept
 }
 
 // credit records what the ledger's memos for t carry for p: chunks by
@@ -651,15 +741,14 @@ func (s *Submitter) sendChunk(p *Plan, i int) error {
 	return nil
 }
 
-// landedManifest returns part 0 of a complete manifest already on the
-// ledger, which the anchor names.
-func landedManifest(manifestParts manifestPartsByNonce) (landed, bool) {
+// landedManifest reports whether a complete manifest is on the ledger.
+func landedManifest(manifestParts manifestPartsByNonce) bool {
 	for _, parts := range manifestParts {
-		if first, ok := completeManifest(parts); ok {
-			return first, true
+		if _, ok := completeManifest(parts); ok {
+			return true
 		}
 	}
-	return landed{}, false
+	return false
 }
 
 // sendManifestPart sends manifest part i as its own transaction.
@@ -698,11 +787,36 @@ func (s *Submitter) DeleteAnchor() error {
 	return s.saveDump()
 }
 
+// recordAnchor saves the finished dump: this run's transactions and the
+// anchor, and nothing a resumed file held besides.
+func (s *Submitter) recordAnchor(ledger uint32, data []byte) error {
+	s.Dump.DID = &dump.DID{LedgerIndex: ledger, Data: strings.ToUpper(hex.EncodeToString(data))}
+	s.stale, s.staleDID = nil, nil
+	return s.saveDump()
+}
+
+// saveDump writes the dump file. Until the anchor lands it also carries the
+// stale entries. An entry whose hash this run has recorded itself is left
+// out: a dump with one hash twice is refused when it is read.
 func (s *Submitter) saveDump() error {
 	if s.DumpOut == "" {
 		return nil
 	}
-	return s.Dump.Save(s.DumpOut)
+	d := *s.Dump
+	if d.DID == nil {
+		d.DID = s.staleDID
+	}
+	have := map[string]bool{}
+	for _, t := range d.Txs {
+		have[strings.ToUpper(t.Hash)] = true
+	}
+	d.Txs = append([]dump.Tx(nil), d.Txs...)
+	for _, t := range s.stale {
+		if !have[strings.ToUpper(t.Hash)] {
+			d.Txs = append(d.Txs, t)
+		}
+	}
+	return d.Save(s.DumpOut)
 }
 
 // feeRate reads the network fee per transaction: the open-ledger fee, never

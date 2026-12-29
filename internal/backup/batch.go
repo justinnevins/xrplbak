@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/justinnevins/xrplbak/internal/anchor"
+	"github.com/justinnevins/xrplbak/internal/discover"
 	"github.com/justinnevins/xrplbak/internal/dump"
 	"github.com/justinnevins/xrplbak/internal/manifest"
 	"github.com/justinnevins/xrplbak/internal/xrpl"
@@ -48,9 +49,9 @@ type batchItem struct {
 	tx    *codec.Tx
 }
 
-// submitBatched is Submit's batched path. recorded and manifestParts come
-// from the dump, so a resumed run does not resend what already landed.
-func (s *Submitter) submitBatched(p *Plan, recorded map[string]dump.Tx, manifestParts manifestPartsByNonce) error {
+// submitBatched is Submit's batched path. recorded and reuse come from
+// resumeState, so a resumed run does not resend what already landed.
+func (s *Submitter) submitBatched(p *Plan, recorded map[string]dump.Tx, reuse *discover.Candidate) error {
 	// Chunks already on the ledger keep their recorded hash and ledger.
 	var pending []int
 	for i := range p.ChunkMemos {
@@ -61,12 +62,9 @@ func (s *Submitter) submitBatched(p *Plan, recorded map[string]dump.Tx, manifest
 
 	// A complete manifest already on the ledger is reused as is; only the
 	// anchor is left, and a batch cannot carry one transaction.
-	if first, ok := landedManifest(manifestParts); ok {
-		if len(pending) > 0 {
-			return errors.New("the dump records a complete manifest but not every chunk it names; refusing to guess. Start a new backup")
-		}
-		s.Log("manifest already on ledger (tx %s)", first.tx.Hash)
-		return s.sendAnchor(p, first.tx.Hash, first.tx.LedgerIndex)
+	if reuse != nil {
+		s.Log("manifest already on ledger (tx %s)", reuse.TxHash)
+		return s.sendAnchor(p, reuse.TxHash, reuse.Ledger)
 	}
 
 	k, err := s.draftParts(p, pending)
@@ -316,8 +314,7 @@ func (s *Submitter) finishBatched(p *Plan, recs []xrpl.TxRecord, ledger uint32) 
 	if s.anchorSent != nil && !bytes.Equal(data, s.anchorSent) {
 		return errors.New("anchor batch validated but the DID entry on the ledger is not the anchor this run sent. Run \"xrplbak verify\" against a server you trust before you rely on this backup")
 	}
-	s.Dump.DID = &dump.DID{LedgerIndex: ledger, Data: strings.ToUpper(hex.EncodeToString(data))}
-	return s.saveDump()
+	return s.recordAnchor(ledger, data)
 }
 
 // sendAnchor is the sequential anchor, used when a resumed run finds the
@@ -332,8 +329,7 @@ func (s *Submitter) sendAnchor(p *Plan, manifestHash string, manifestLedger uint
 	if err != nil {
 		return fmt.Errorf("anchor: %w", err)
 	}
-	s.Dump.DID = &dump.DID{LedgerIndex: ledger, Data: strings.ToUpper(hex.EncodeToString(data))}
-	return s.saveDump()
+	return s.recordAnchor(ledger, data)
 }
 
 // BaseFees counts the base fees a run with c chunks and k manifest parts

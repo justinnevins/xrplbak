@@ -8,6 +8,7 @@ import (
 	"github.com/justinnevins/xrplbak/internal/backup"
 	"github.com/justinnevins/xrplbak/internal/crypto"
 	"github.com/justinnevins/xrplbak/internal/discover"
+	"github.com/justinnevins/xrplbak/internal/dump"
 	"github.com/justinnevins/xrplbak/internal/restore"
 	"github.com/justinnevins/xrplbak/internal/xrpl"
 )
@@ -56,34 +57,65 @@ func readBack(client xrpl.Client, kf *crypto.KeyFile, account string, p *backup.
 		}
 		return 0, fail(exitNetwork, "backup %s was not found on the ledger after %s", id, readBackTries*readBackPoll)
 	}
+	return proveBackup(client, keys, res, cand, p, "on the ledger", "read-back FAILED: ")
+}
+
+// proveBackup rebuilds p from cand and p's own bundle, and passes only when
+// restore would pick cand and every file comes back byte for byte. where and
+// prefix word the errors.
+func proveBackup(client xrpl.Client, keys discover.Keys, res *discover.Result, cand *discover.Candidate, p *backup.Plan, where, prefix string) (int, error) {
+	id := p.Manifest.BackupID
 	if res.Latest != cand {
 		newest := "none"
 		if res.Latest != nil {
 			newest = res.Latest.Manifest.BackupID
 		}
-		return 0, fail(exitIncomplete, "backup %s is on the ledger, but restore would pick %s, not this one", id, newest)
+		return 0, fail(exitIncomplete, "backup %s is %s, but restore would pick %s, not this one", id, where, newest)
 	}
 	entries, err := discover.Fetch(client, keys, res, cand)
 	if err != nil {
-		return 0, fetchFail(err, "read-back FAILED: ")
+		return 0, fetchFail(err, prefix)
 	}
 	bundle, err := discover.OpenBundle(keys, cand, p.Bundle)
 	if err != nil {
-		return 0, fail(exitAuth, "read-back FAILED: bundle: %v", err)
+		return 0, fail(exitAuth, "%sbundle: %v", prefix, err)
 	}
 	plan, err := restore.Build(cand.Manifest, entries, bundle)
 	if err != nil {
-		return 0, fail(exitIncomplete, "read-back FAILED: %v", err)
+		return 0, fail(exitIncomplete, "%s%v", prefix, err)
 	}
 	if len(plan.Files) != len(p.Manifest.Files) {
-		return 0, fail(exitIncomplete, "read-back FAILED: %d file(s) rebuilt, the backup has %d", len(plan.Files), len(p.Manifest.Files))
+		return 0, fail(exitIncomplete, "%s%d file(s) rebuilt, the backup has %d", prefix, len(plan.Files), len(p.Manifest.Files))
 	}
 	for _, f := range plan.Files {
 		if !f.Complete() {
-			return 0, fail(exitIncomplete, "read-back FAILED: %s did not rebuild to the backed-up bytes", f.Path)
+			return 0, fail(exitIncomplete, "%s%s did not rebuild to the backed-up bytes", prefix, f.Path)
 		}
 	}
 	return len(plan.Files), nil
+}
+
+// checkDump proves the dump file at path the way readBack proves the ledger
+// copy: read from disk, it must restore this backup with this run's bundle.
+// It needs no network.
+func checkDump(path string, kf *crypto.KeyFile, account string, p *backup.Plan) error {
+	d, err := dump.Load(path)
+	if err != nil {
+		return err
+	}
+	client := &dump.Client{D: d}
+	keys := discover.FileKeys{E: kf.Epoch, Key: kf.Key}
+	res, err := discover.Run(client, keys, account, kf.Epoch)
+	if err != nil {
+		return err
+	}
+	for _, c := range res.Candidates {
+		if c.Manifest.BackupID == p.Manifest.BackupID {
+			_, err := proveBackup(client, keys, res, c, p, "in the dump", "")
+			return err
+		}
+	}
+	return fmt.Errorf("it does not hold backup %s", p.Manifest.BackupID)
 }
 
 // warnChangedFiles compares each backed-up file with the file on disk now.
