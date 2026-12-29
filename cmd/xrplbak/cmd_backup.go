@@ -15,8 +15,10 @@ import (
 	"github.com/justinnevins/xrplbak/internal/cfg"
 	"github.com/justinnevins/xrplbak/internal/crypto"
 	"github.com/justinnevins/xrplbak/internal/dump"
+	"github.com/justinnevins/xrplbak/internal/manifest"
 	"github.com/justinnevins/xrplbak/internal/pubattest"
 	"github.com/justinnevins/xrplbak/internal/redact"
+	"github.com/justinnevins/xrplbak/internal/restore"
 	"github.com/justinnevins/xrplbak/internal/xrpl"
 	"github.com/justinnevins/xrplbak/internal/xrpl/codec"
 	"github.com/justinnevins/xrplbak/internal/xrpl/sign"
@@ -424,6 +426,16 @@ func runBackup(f *backupFlags, o backup.Options, att *attestKey, kf *crypto.KeyF
 	return doDryRun(o, warns, f.out, next)
 }
 
+// placementClash returns why restore --write would refuse to place the
+// files of m, or nil.
+func placementClash(m *manifest.Manifest) error {
+	plan := &restore.Plan{ConfigPath: m.Files[0].Path}
+	for _, f := range m.Files {
+		plan.Files = append(plan.Files, restore.File{Path: f.Path})
+	}
+	return plan.PlacementClash()
+}
+
 func planReport(p *backup.Plan, o backup.Options) {
 	m := p.Manifest
 	hr("Plan")
@@ -440,6 +452,9 @@ func planReport(p *backup.Plan, o backup.Options) {
 	if m.Tombstone {
 		fmt.Fprintln(stdout, "  tombstone:   yes. No data will be stored.")
 		return
+	}
+	if clash := placementClash(m); clash != nil {
+		fmt.Fprintf(stdout, "  WARNING: restore --write will refuse this backup: %v. Rename one of them, or plan to copy the files by hand from the restore dry run.\n", clash)
 	}
 	hr("Redactions (kept only in the off-chain bundle)")
 	summarizeMoves(p.Moves)

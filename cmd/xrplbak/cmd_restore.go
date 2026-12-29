@@ -526,7 +526,12 @@ func restoreDryRun(plan *restore.Plan) error {
 	}
 	hr("Dry run")
 	fmt.Fprintf(stdout, "  files written under %s\n", dir)
-	fmt.Fprintln(stdout, "  Inspect them. Then re-run with --write --target /etc/xrpld to place them.")
+	if clash := plan.PlacementClash(); clash != nil {
+		fmt.Fprintf(stdout, "  WARNING: --write will refuse this backup: %v.\n", clash)
+		fmt.Fprintln(stdout, "  Inspect the files. Then copy them into place by hand from that folder.")
+	} else {
+		fmt.Fprintln(stdout, "  Inspect them. Then re-run with --write --target /etc/xrpld to place them.")
+	}
 	fmt.Fprintln(stdout, modeLine(runtime.GOOS))
 	return nil
 }
