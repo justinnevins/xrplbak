@@ -13,10 +13,12 @@ import (
 
 	"github.com/justinnevins/xrplbak/internal/backup"
 	"github.com/justinnevins/xrplbak/internal/chunk"
+	"github.com/justinnevins/xrplbak/internal/crypto"
 	"github.com/justinnevins/xrplbak/internal/discover"
 	"github.com/justinnevins/xrplbak/internal/pubattest"
 	"github.com/justinnevins/xrplbak/internal/testsupport/fake"
 	"github.com/justinnevins/xrplbak/internal/xrpl"
+	"github.com/justinnevins/xrplbak/internal/xrpl/codec"
 )
 
 // manifestTxs returns the indexes in the ledger's history of the
@@ -83,6 +85,34 @@ func TestF123DumpOrderDoesNotChangeTheAttestation(t *testing.T) {
 	slices.Reverse(w.ledger.Txs)
 	if got := verdict("reversed"); got != honest {
 		t.Error("a reversed file changes the verdict")
+	}
+	// A server that does not list the oldest first gets the same verdict.
+	srv := ledgerServer(w, false)
+	defer srv.Close()
+	for i := range orig {
+		w.ledger.Txs = append(slices.Delete(slices.Clone(orig), i, i+1), orig[i])
+		r := w.run("", "attest-verify", "--rpc", srv.URL, "--account", account, "--validator-key", vpk)
+		if r.code != exitOK || !strings.Contains(r.out, "attestation key 2") {
+			t.Errorf("server lists entry %d last: exit %d, or another verdict", i, r.code)
+		}
+	}
+
+	// Found in review: whoever kept key 1 posts with a ticket, which has
+	// Sequence 0, in the ledger that replaced key 1. It still comes after.
+	w.ledger.Txs = slices.Clone(orig)
+	var replaced uint32
+	for i := range w.ledger.Txs {
+		for _, m := range w.ledger.Txs[i].Memos {
+			if d, ok := pubattest.DecodeDelegation(m); ok && d.DSeq == 2 {
+				replaced = w.ledger.Txs[i].LedgerIndex
+			}
+			if string(m.Data) == string(memo.Data) {
+				w.ledger.Txs[i].LedgerIndex, w.ledger.Txs[i].Sequence = replaced, 0
+			}
+		}
+	}
+	if got := verdict("ticket"); !strings.Contains(got, "attestation key 2") || !strings.Contains(got, "WARNING") {
+		t.Errorf("a ticketed attestation by the replaced key is not reported:\n%s", got)
 	}
 }
 
@@ -314,6 +344,106 @@ func TestF125WhichPartsCount(t *testing.T) {
 		if !strings.Contains(r.out, "2 of ") {
 			t.Errorf("%s: the incomplete manifest is not mentioned at all", c.name)
 		}
+	}
+}
+
+// A source that gives no ledger index cannot say what landed first, so the
+// warning is printed.
+func TestF125UnknownLedgerWarns(t *testing.T) {
+	for _, c := range []struct {
+		name           string
+		selected, part bool // which ledger index is unknown
+	}{{"incomplete one unknown", false, true}, {"selected one unknown", true, false}} {
+		w := newWorld(t, 125)
+		p, _ := w.cutRun(w.cutOptions(), 2)
+		for _, i := range w.manifestTxs(p.BackupID) {
+			w.ledger.Txs[i].LedgerIndex = 1001 // before the selected backup
+			if c.part {
+				w.ledger.Txs[i].LedgerIndex = 0
+			}
+		}
+		if c.selected {
+			for _, i := range w.manifestTxs(w.plan.BackupID) {
+				w.ledger.Txs[i].LedgerIndex = 0
+			}
+		}
+		r := w.run("", "verify", "--dump", w.dumpFile("u"), "--words-file", w.words, "--account", w.writer.Address())
+		if newerWarning(r.out) == "" {
+			t.Errorf("%s: exit %d, no warning", c.name, r.code)
+		}
+	}
+}
+
+// A backup started after a tombstone and cut off: the tombstone still
+// decides the exit code, and the warning is still printed.
+func TestF125CutRunAfterATombstone(t *testing.T) {
+	w := newWorld(t, 125)
+	w.postAt(w.key, 2, true)
+	o := w.cutOptions()
+	o.Seq = 3
+	w.cutRun(o, 2)
+	r := w.run("", "verify", "--dump", w.dumpFile("t"), "--words-file", w.words, "--account", w.writer.Address())
+	if r.code != exitIncomplete || newerWarning(r.out) == "" {
+		t.Errorf("exit %d, want %d; warning %q", r.code, exitIncomplete, newerWarning(r.out))
+	}
+}
+
+// Only a manifest that opened proves that a cut run was finished. A whole
+// one with the same id that does not open is junk, and must not take the
+// warning away, wherever it landed.
+func TestF125JunkDoesNotHideTheWarning(t *testing.T) {
+	w := newWorld(t, 125)
+	p, _ := w.cutRun(w.cutOptions(), 2)
+	memo, err := chunk.Encode(chunk.TypeManifest, p.BackupID, 0, 1, make([]byte, crypto.ManifestNonceLen), make([]byte, 64))
+	must(t, err)
+	junk := w.ledger.Txs[0]
+	junk.Hash, junk.LedgerIndex, junk.Sequence, junk.Memos = strings.Repeat("EE", 32), 1001, 0, []codec.Memo{memo}
+	w.ledger.Txs = append([]xrpl.TxRecord{junk}, w.ledger.Txs...)
+	r := w.run("", "verify", "--dump", w.dumpFile("j"), "--words-file", w.words, "--account", w.writer.Address())
+	if !strings.Contains(r.out, "1 rejected") {
+		t.Fatal("the junk manifest was not read as one")
+	}
+	if l := newerWarning(r.out); !strings.Contains(l, "junk") {
+		t.Errorf("exit %d, want the warning, with junk as a possible cause: %q", r.code, l)
+	}
+}
+
+// The next backup's plan prints the warning too, about the very backup it
+// resumes, so the warning has to say how to finish it.
+func TestF125WarningSaysHowToFinish(t *testing.T) {
+	w := newWorld(t, 125)
+	w.cutRun(w.cutOptions(), 2)
+	_, _, warns, err := backup.NextSeq(w.ledger, w.key, w.writer.Address())
+	must(t, err)
+	if got := strings.Join(warns, "\n"); !strings.Contains(got, incompleteNewer) || !strings.Contains(got, "same backup command again") {
+		t.Errorf("the plan's warnings do not say how to finish the backup: %q", got)
+	}
+}
+
+// F-123: one history, one report. The order of these warnings came from a
+// map.
+func TestF123OversizedWarningsKeepOneOrder(t *testing.T) {
+	w := newWorld(t, 125)
+	for i := byte(0); i < 6; i++ {
+		id := slices.Repeat([]byte{i + 1}, 16)
+		memo, err := chunk.Encode(chunk.TypeManifest, id, 0, chunk.MaxManifestParts+1, make([]byte, crypto.ManifestNonceLen), make([]byte, 64))
+		must(t, err)
+		tx := w.ledger.Txs[0]
+		tx.Hash, tx.LedgerIndex, tx.Memos = strings.Repeat(fmt.Sprintf("%02X", i+1), 32), 3000+uint32(i), []codec.Memo{memo}
+		w.ledger.Txs = append(w.ledger.Txs, tx)
+	}
+	first := ""
+	for i := 0; i < 20; i++ {
+		res, err := discover.Run(w.ledger, discover.FileKeys{E: 0, Key: w.key.Key}, w.writer.Address(), 0)
+		must(t, err)
+		if got := strings.Join(res.Warnings, "\n"); first == "" {
+			first = got
+		} else if got != first {
+			t.Fatal("the same history gives its warnings in another order")
+		}
+	}
+	if strings.Count(first, "above the limit") != 6 {
+		t.Errorf("want 6 oversized warnings: %s", first)
 	}
 }
 

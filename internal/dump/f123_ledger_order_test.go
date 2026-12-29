@@ -35,3 +35,26 @@ func TestF123AccountTxIsOldestFirst(t *testing.T) {
 		t.Error("reading the dump reordered its entries")
 	}
 }
+
+// Found in review: a transaction that uses a ticket carries Sequence 0, so
+// its place among others in one ledger is not known from the sequence. That
+// ledger keeps the file's order, which is the ledger's in an untouched dump.
+func TestF123TicketsKeepTheirPlace(t *testing.T) {
+	const acct = "rA"
+	d := &Dump{V: Version, Account: acct}
+	for i, e := range []struct{ ledger, seq uint32 }{{30, 9}, {20, 5}, {20, 0}, {20, 4}, {10, 2}, {10, 1}} {
+		raw, _ := json.Marshal(map[string]any{"Account": acct, "TransactionType": "AccountSet", "Sequence": e.seq})
+		d.Txs = append(d.Txs, Tx{Hash: fmt.Sprintf("%064d", i), LedgerIndex: e.ledger, Result: "tesSUCCESS", TxJSON: raw})
+	}
+	txs, _, err := (&Client{D: d}).AccountTx(acct)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []uint32
+	for _, tx := range txs {
+		got = append(got, tx.Sequence)
+	}
+	if want := "[1 2 5 0 4 9]"; fmt.Sprint(got) != want {
+		t.Errorf("sequences in order %v, want %s", got, want)
+	}
+}
