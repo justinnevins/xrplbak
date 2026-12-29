@@ -162,7 +162,7 @@ func parseBackupFlags(args []string) (*backupFlags, error) {
 	f := &backupFlags{}
 	fs.StringVar(&f.config, "config", "", "path to xrpld.cfg or rippled.cfg (default: auto-detect)")
 	fs.StringVar(&f.validators, "validators", "", "path to validators.txt (default: from [validators_file] or beside the config)")
-	fs.Var(&f.includes, "include", "extra file for the off-chain bundle (repeatable). Key material is refused")
+	fs.Var(&f.includes, "include", "extra file for the off-chain bundle (repeatable). Key material is refused, and so are the xrplbak key file, recovery words and shares")
 	fs.StringVar(&f.key, "key", "", "path to xrplbak.key (default: next to the config, then ./xrplbak.key)")
 	fs.BoolVar(&f.keyPass, "key-passphrase", false, "prompt for the key file passphrase")
 	fs.StringVar(&f.out, "out", "xrplbak-out", "directory for the bundle, dump, and report")

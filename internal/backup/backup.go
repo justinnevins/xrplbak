@@ -4,6 +4,7 @@
 package backup
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -343,6 +344,13 @@ func refuseSecrets(path string, raw []byte) error {
 	for _, text := range []string{low, strings.ReplaceAll(low, "\x00", "")} {
 		if strings.Contains(text, "secret_key") || strings.Contains(text, "-----begin") {
 			return fmt.Errorf("%s: refused. File contains key material (secret_key or PEM)", path)
+		}
+	}
+	// The tool's own secrets (F-117). In the bundle they would recover
+	// nothing: it opens only with the key they hold.
+	for _, b := range [][]byte{raw, bytes.ReplaceAll(raw, []byte{0}, nil)} {
+		if own := crypto.OwnSecret(b); own != "" {
+			return fmt.Errorf("%s: refused. File holds %s. The bundle opens only with your recovery key, so a copy inside it cannot help you recover. Keep the words or shares on paper, away from this host", path, own)
 		}
 	}
 	return nil

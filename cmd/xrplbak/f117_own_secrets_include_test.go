@@ -114,16 +114,17 @@ func TestF117RecoveryShareAsInclude(t *testing.T) {
 	printed := strings.SplitN(out[i:], "\n", 2)[0]
 	mid := strings.Index(s[30:], "-") + 31
 	for name, body := range map[string]string{
-		"alone":            s + "\n",
-		"all of them":      strings.Join(shares, "\n") + "\n",
-		"as init shows it": printed + "\n",
-		"in a longer note": "Keep this safe.\nMy share is " + s + ", the others are with Ann.\n",
-		"lower case":       strings.ToLower(s),
-		"spaces":           "share 2 of 3: " + strings.ReplaceAll(s, "-", " "),
-		"no groups":        strings.ReplaceAll(s, "-", ""),
-		"over two lines":   s[:mid] + "\n" + s[mid:] + "\n",
-		"O and I typed":    strings.NewReplacer("0", "O", "1", "I").Replace(s),
-		"UTF-16":           string(utf16le(printed + "\r\n")),
+		"alone":             s + "\n",
+		"all of them":       strings.Join(shares, "\n") + "\n",
+		"as init shows it":  printed + "\n",
+		"in a longer note":  "Keep this safe.\nMy share is " + s + ", the others are with Ann.\n",
+		"lower case":        strings.ToLower(s),
+		"spaces":            "share 2 of 3: " + strings.ReplaceAll(s, "-", " "),
+		"spaces, in a note": "shares\nshare 2 of 3: " + strings.ReplaceAll(s, "-", " ") + "\nend\n",
+		"no groups":         strings.ReplaceAll(s, "-", ""),
+		"over two lines":    s[:mid] + "\n" + s[mid:] + "\n",
+		"O and I typed":     strings.NewReplacer("0", "O", "1", "I").Replace(s),
+		"UTF-16":            string(utf16le(printed + "\r\n")),
 	} {
 		t.Run(name, func(t *testing.T) { wantRefused(t, includeFile(t, w, []byte(body)), "recovery share") })
 	}
