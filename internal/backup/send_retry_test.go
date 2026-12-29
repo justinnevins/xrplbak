@@ -105,14 +105,16 @@ func TestSendKeepsWaitingAtItsLastLedger(t *testing.T) {
 	}
 }
 
-// With no ledger closing, 45 polls of 2 s, then a new attempt.
+// With no ledger closing, 45 polls of 2 s, then a new attempt. The account's
+// sequence shows that the first one was used, so it is looked up again and
+// not paid for twice (F-129; this test used to expect the second submit).
 func TestSendPollsFortyFiveTimesBeforeTryingAgain(t *testing.T) {
 	e, sleeps, err := sendOne(t, func(l *fake.Ledger) { l.Delay = 46; l.Stall = true })
 	if err != nil {
 		t.Fatal(err)
 	}
-	if e.ledger.Submitted != 2 {
-		t.Fatalf("submitted %d, want 2", e.ledger.Submitted)
+	if e.ledger.Submitted != 1 || accountSets(e.ledger) != 1 {
+		t.Fatalf("submitted %d, on ledger %d, want 1 and 1", e.ledger.Submitted, accountSets(e.ledger))
 	}
 	if len(sleeps) != 46 || count(sleeps, 2*time.Second) != 46 {
 		t.Fatalf("%d sleeps; want 45 polls for the first attempt and 1 for the second", len(sleeps))

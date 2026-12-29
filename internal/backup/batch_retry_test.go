@@ -143,15 +143,18 @@ func TestBatchKeepsWaitingAtItsLastLedger(t *testing.T) {
 }
 
 // With no ledger closing, the run polls 45 times, 90 s, then tries again.
+// The account's sequence shows that the first batch was used, so it is
+// looked up again and not paid for twice (F-129; this test used to expect
+// the second batch).
 func TestBatchPollsFortyFiveTimesBeforeTryingAgain(t *testing.T) {
 	e, sleeps, err := batchRun(t, func(l *fake.Ledger) { l.Delay = 46; l.Stall = true })
 	if err != nil {
 		t.Fatal(err)
 	}
 	// The first batch stays unvalidated through 45 polls; the second
-	// attempt sends a new batch, which validates on its first poll.
-	if e.ledger.Submitted != 2 || e.ledger.Batches != 2 {
-		t.Fatalf("submitted %d, batches %d; want 2 and 2", e.ledger.Submitted, e.ledger.Batches)
+	// attempt sends nothing and finds it validated on its first poll.
+	if e.ledger.Submitted != 1 || e.ledger.Batches != 1 {
+		t.Fatalf("submitted %d, batches %d; want 1 and 1", e.ledger.Submitted, e.ledger.Batches)
 	}
 	if len(sleeps) != 46 || count(sleeps, 2*time.Second) != 46 {
 		t.Fatalf("%d sleeps; want 45 polls for the first batch and 1 for the second", len(sleeps))
