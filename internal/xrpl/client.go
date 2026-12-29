@@ -35,7 +35,7 @@ type TxRecord struct {
 // them: by ledger, then by account sequence. A transaction sent with a
 // ticket has Sequence 0 and says nothing about its place, so a ledger that
 // holds one keeps the order the records came in.
-func SortOldestFirst(txs []TxRecord) {
+func SortOldestFirst(txs []TxRecord, account string) {
 	slices.SortStableFunc(txs, func(a, b TxRecord) int { return cmp.Compare(a.LedgerIndex, b.LedgerIndex) })
 	for len(txs) > 0 {
 		n := 1

@@ -447,6 +447,61 @@ func TestF123OversizedWarningsKeepOneOrder(t *testing.T) {
 	}
 }
 
+// Found in review: anyone holding the writer key can post many oversized
+// manifests, and reading them must not take quadratic time.
+func TestF123ManyOversizedManifestsReadFast(t *testing.T) {
+	w := newWorld(t, 125)
+	base := w.ledger.Txs[0]
+	for i := 0; i < 100_000; i++ {
+		id := fmt.Appendf(nil, "%016d", i)
+		memo, err := chunk.Encode(chunk.TypeManifest, id, 0, chunk.MaxManifestParts+1, make([]byte, crypto.ManifestNonceLen), make([]byte, 17))
+		must(t, err)
+		base.Hash, base.LedgerIndex, base.Memos = fmt.Sprintf("%064d", i), 3000+uint32(i), []codec.Memo{memo}
+		w.ledger.Txs = append(w.ledger.Txs, base)
+	}
+	start := time.Now()
+	res, err := discover.Run(w.ledger, discover.FileKeys{E: 0, Key: w.key.Key}, w.writer.Address(), 0)
+	must(t, err)
+	if d := time.Since(start); res.Rejected != 100_000 || d > 4*time.Second {
+		t.Errorf("%d rejected in %v", res.Rejected, d)
+	}
+}
+
+// Found in review: with a key file one epoch behind, a newer run that was
+// cut off and then finished is whole on the ledger but does not open. The
+// warning about manifests that do not open covers it; "is incomplete" and
+// the advice to finish it would be false.
+func TestF125FinishedRunFromANewerEpoch(t *testing.T) {
+	w := newWorld(t, 125)
+	old := w.key
+	w.key = w.keyAt(1)
+	o := w.cutOptions()
+	o.Seq = 1
+	_, out := w.cutRun(o, 2)
+	must(t, doSubmit(o, w.ledger, "fake", w.writer, out, 0, false, true, "off", "", "", nil, nil, "", "", "", submitExtras{}))
+	w.key = old
+	r := w.run("", "verify", "--dump", w.dumpFile("e"), "--key", w.keyFile)
+	if r.code != exitOK || !strings.Contains(r.out, unopenedAfter) || newerWarning(r.out) != "" {
+		t.Errorf("exit %d; want only the warning about a manifest that does not open, also got %q", r.code, newerWarning(r.out))
+	}
+}
+
+// Found in review: account_tx also returns other accounts' transactions
+// that touch this one. Their tickets say nothing about this account's order.
+func TestF123AnotherAccountsTicket(t *testing.T) {
+	recs := []xrpl.TxRecord{{LedgerIndex: 5, Account: "rA", Sequence: 3}, {LedgerIndex: 5, Account: "rB"}, {LedgerIndex: 5, Account: "rA", Sequence: 2}}
+	xrpl.SortOldestFirst(recs, "rA")
+	var own []uint32
+	for _, r := range recs {
+		if r.Account == "rA" {
+			own = append(own, r.Sequence)
+		}
+	}
+	if !slices.Equal(own, []uint32{2, 3}) {
+		t.Errorf("own sequences in order %v, want 2 then 3", own)
+	}
+}
+
 // An interrupted backup must not block a tombstone: the count that
 // StaleTombstone reads is for manifests that are complete and do not open.
 func TestF125CutRunDoesNotFlagATombstone(t *testing.T) {

@@ -140,7 +140,7 @@ func Run(c xrpl.Client, keys Keys, account string, epochHint uint32) (*Result, e
 	// The first landing of a manifest part is the one that counts, so the
 	// result must not depend on the order the client lists them in (F-123).
 	txs = slices.Clone(txs)
-	xrpl.SortOldestFirst(txs)
+	xrpl.SortOldestFirst(txs, account)
 	sc := scanManifests(txs, account)
 	pending := openSets(res, keys, sc, epochHint, floor)
 	pending = searchUpward(res, keys, sc, pending, epochHint)

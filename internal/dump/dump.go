@@ -138,7 +138,7 @@ func (c *Client) AccountTx(account string) ([]xrpl.TxRecord, xrpl.Range, error) 
 		}
 		out = append(out, *r)
 	}
-	xrpl.SortOldestFirst(out)
+	xrpl.SortOldestFirst(out, account)
 	return out, rng, nil
 }
 

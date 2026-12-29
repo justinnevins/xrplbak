@@ -43,7 +43,7 @@ func cmdAttestVerify(args []string) error {
 	}
 
 	// Evaluate judges which key is current by this order (F-123).
-	xrpl.SortOldestFirst(txs)
+	xrpl.SortOldestFirst(txs, *account)
 	f := pubattest.Evaluate(txs, *account)
 
 	hr("Public attestation")
