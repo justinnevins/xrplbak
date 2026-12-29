@@ -1,0 +1,175 @@
+package main
+
+import (
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"testing"
+	"unicode/utf16"
+
+	"github.com/justinnevins/xrplbak/internal/crypto"
+	"github.com/justinnevins/xrplbak/internal/testsupport/posix"
+)
+
+// includeFile runs a backup dry run with one --include of this content,
+// under a name that says nothing.
+func includeFile(t *testing.T, w *world, body []byte) result {
+	t.Helper()
+	p := filepath.Join(t.TempDir(), "notes.txt")
+	must(t, os.WriteFile(p, body, 0o600))
+	return w.run("", "backup", "--config", w.cfgPath, "--validators", w.valPath, "--key", w.keyFile, "--no-settings", "--out", t.TempDir(), "--include", p)
+}
+
+func wantRefused(t *testing.T, r result, what string) {
+	t.Helper()
+	if r.code == exitOK || !strings.Contains(r.out, "refused") || !strings.Contains(r.out, what) {
+		t.Errorf("exit %d, want a refusal that says %q", r.code, what)
+	}
+	if strings.Contains(r.out, "bundle written") {
+		t.Error("a bundle was written")
+	}
+}
+
+// initOutput runs the real init and returns what it prints, so the tests
+// use the list the operator copies.
+func initOutput(t *testing.T, extra ...string) string {
+	t.Helper()
+	posix.Need(t)
+	w := &world{t: t}
+	r := w.run("", append([]string{"init", "--out", t.TempDir(), "--yes"}, extra...)...)
+	if r.code != exitOK {
+		t.Fatalf("init: exit %d", r.code)
+	}
+	return r.out
+}
+
+func utf16le(s string) []byte {
+	b := []byte{0xff, 0xfe}
+	for _, u := range utf16.Encode([]rune(s)) {
+		b = append(b, byte(u), byte(u>>8))
+	}
+	return b
+}
+
+// F-117: --include accepted the tool's own key file under any name that
+// does not end in .key.
+func TestF117KeyFileAsInclude(t *testing.T) {
+	w := newWorld(t, 117)
+	plain := w.key.Encode()
+	wrapped, err := w.key.EncodeWrapped([]byte("pass"))
+	must(t, err)
+	damaged := append([]byte{}, plain[:60]...)
+	for name, b := range map[string][]byte{"plain": plain, "wrapped": wrapped, "cut off": damaged} {
+		t.Run(name, func(t *testing.T) { wantRefused(t, includeFile(t, w, b), "xrplbak key file") })
+	}
+}
+
+// F-117: the 24 recovery words were accepted in any form.
+func TestF117RecoveryWordsAsInclude(t *testing.T) {
+	w := newWorld(t, 118)
+	words := w.root.ToWords()
+	line := strings.Join(words, " ")
+	var numbered []string
+	for _, l := range strings.Split(initOutput(t), "\n") {
+		if regexp.MustCompile(`^\s+\d+\. [a-z]`).MatchString(l) {
+			numbered = append(numbered, l)
+		}
+	}
+	if len(numbered) != 4 {
+		t.Fatalf("init printed %d lines of numbered words, want 4", len(numbered))
+	}
+	list := strings.Join(numbered, "\n") + "\n"
+	wrong := append([]string{}, words...)
+	wrong[3], wrong[4] = "zoo", "zoo"
+	for name, body := range map[string]string{
+		"one line":            line + "\n",
+		"no newline":          line,
+		"one per line":        strings.Join(words, "\n") + "\n",
+		"Windows lines":       strings.Join(words, "\r\n") + "\r\n",
+		"commas":              strings.Join(words, ", "),
+		"the list init shows": list,
+		"numbers touch":       strings.ReplaceAll(list, ". ", "."),
+		"numbers, brackets":   strings.ReplaceAll(list, ". ", ") "),
+		"upper case":          strings.ToUpper(list),
+		"a word is wrong":     strings.Join(wrong, " "),
+		"UTF-16":              string(utf16le(list)),
+		"UTF-8 with a mark":   "\ufeff" + line,
+	} {
+		t.Run(name, func(t *testing.T) { wantRefused(t, includeFile(t, w, []byte(body)), "24 recovery words") })
+	}
+}
+
+// F-117: a share has a checksum, so it is recognized wherever it stands.
+func TestF117RecoveryShareAsInclude(t *testing.T) {
+	w := newWorld(t, 119)
+	shares, err := w.root.Split(3, 2)
+	must(t, err)
+	s := shares[1]
+	out := initOutput(t, "--shares", "3")
+	i := strings.Index(out, "  share 2 of 3:")
+	if i < 0 {
+		t.Fatal("init printed no share 2 of 3")
+	}
+	printed := strings.SplitN(out[i:], "\n", 2)[0]
+	mid := strings.Index(s[30:], "-") + 31
+	for name, body := range map[string]string{
+		"alone":            s + "\n",
+		"all of them":      strings.Join(shares, "\n") + "\n",
+		"as init shows it": printed + "\n",
+		"in a longer note": "Keep this safe.\nMy share is " + s + ", the others are with Ann.\n",
+		"lower case":       strings.ToLower(s),
+		"spaces":           "share 2 of 3: " + strings.ReplaceAll(s, "-", " "),
+		"no groups":        strings.ReplaceAll(s, "-", ""),
+		"over two lines":   s[:mid] + "\n" + s[mid:] + "\n",
+		"O and I typed":    strings.NewReplacer("0", "O", "1", "I").Replace(s),
+		"UTF-16":           string(utf16le(printed + "\r\n")),
+	} {
+		t.Run(name, func(t *testing.T) { wantRefused(t, includeFile(t, w, []byte(body)), "recovery share") })
+	}
+}
+
+// Ordinary files must still go in, byte for byte, among them ones that
+// only resemble the refused forms.
+func TestF117OrdinaryIncludesStillWork(t *testing.T) {
+	w := newWorld(t, 120)
+	words := w.root.ToWords()
+	shares, err := w.root.Split(3, 2)
+	must(t, err)
+	broken := []byte(shares[0])
+	if broken[0]++; broken[10] == 'A' {
+		broken[10] = 'B'
+	} else {
+		broken[10] = 'A'
+	}
+	cfg, err := os.ReadFile(w.cfgPath)
+	must(t, err)
+	for name, body := range map[string][]byte{
+		"empty":                   nil,
+		"23 words":                []byte(strings.Join(words[:23], " ")),
+		"25 words":                []byte(strings.Join(words, " ") + " zoo"),
+		"24 words, one not BIP39": []byte(strings.Join(words[:23], " ") + " rippled"),
+		"a config":                cfg,
+		"magic later in a file":   []byte("# XBKK is the key file magic\n"),
+		"a bundle":                w.plan.Bundle,
+		"base32 without a sum":    broken,
+		"sha256 sums":             []byte(strings.Repeat("0123456789abcdef", 4) + "  file.txt\n"),
+		"a systemd unit":          []byte("[Unit]\nDescription=xrpld\nAfter=network-online.target\n\n[Service]\nExecStart=/usr/bin/xrpld\nRestart=on-failure\n"),
+	} {
+		t.Run(name, func(t *testing.T) {
+			if r := includeFile(t, w, body); r.code != exitOK {
+				t.Errorf("exit %d, want 0", r.code)
+			}
+		})
+	}
+}
+
+// Every split init allows is recognized, not only the one above.
+func TestF117EveryShareSizeIsRecognized(t *testing.T) {
+	w := newWorld(t, 121)
+	for _, n := range []int{2, crypto.MaxShares} {
+		shares, err := w.root.Split(n, n)
+		must(t, err)
+		wantRefused(t, includeFile(t, w, []byte(shares[n-1])), "recovery share")
+	}
+}
