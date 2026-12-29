@@ -4,9 +4,9 @@ Rules are code in `internal/redact`. This page explains them.
 
 ## Refused (C0)
 
-Stanzas `[validation_seed]`, `[node_seed]`, `[ssl_key]`. Any line holding a base58 seed (`s` + 28 to 30 base58 chars, whatever touches it: `seed_s...`, `s..._old` and `1s...` are refused too) or an RFC 1751 12-word key in any stanza except `[validator_token]` and `[validator_key_revocation]` (their base64 bodies can contain look-alike runs). Any PEM header anywhere. Any `# xrplbak:` restore marker (finish the restore before backing up). Any `--include` named validator-keys.json, wallet.db, *.pem, *.key, or containing `secret_key` or a PEM header.
+Stanzas `[validation_seed]`, `[node_seed]`, `[ssl_key]`. Any line holding a base58 seed (`s` + 28 to 30 base58 chars, whatever touches it: `seed_s...`, `s..._old` and `1s...` are refused too) or an RFC 1751 12-word key in any stanza except `[validator_token]` and `[validator_key_revocation]` (their base64 bodies can contain look-alike runs). Any PEM header anywhere. Any `# xrplbak:` restore marker (finish the restore before backing up). Any `--include` named validator-keys.json, wallet.db, *.pem, *.key, or containing `secret_key` or a PEM header. Any `--include` that is an xrplbak key file, or a file of up to 64 KiB that contains the 24 recovery words in a row (with or without list numbers) or a recovery share in the groups `init` prints.
 
-The run aborts with exit code 3 and names the stanza and line.
+The run aborts with exit code 3 and names the stanza and line. A refused `--include` exits 1 and names the file.
 
 ## Bundle only (C1 and C2)
 
