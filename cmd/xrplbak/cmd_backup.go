@@ -429,6 +429,9 @@ func runBackup(f *backupFlags, o backup.Options, att *attestKey, kf *crypto.KeyF
 // placementClash returns why restore --write would refuse to place the
 // files of m, or nil.
 func placementClash(m *manifest.Manifest) error {
+	if len(m.Files) == 0 {
+		return nil
+	}
 	plan := &restore.Plan{ConfigPath: m.Files[0].Path}
 	for _, f := range m.Files {
 		plan.Files = append(plan.Files, restore.File{Path: f.Path})

@@ -327,6 +327,9 @@ func cmdVerify(args []string) error {
 		}
 		fmt.Fprintf(stdout, "  restore check: every file rebuilds to its backed-up bytes (%d file(s))\n", len(plan.Files))
 	}
+	if clash := placementClash(latest.Manifest); clash != nil {
+		fmt.Fprintf(stdout, "  WARNING: restore --write will refuse this backup: %v. A restore dry run still writes every file; copy them into place by hand from there.\n", clash)
+	}
 	if *asJSON {
 		fmt.Fprintln(stdout, string(latest.Plain))
 	}
