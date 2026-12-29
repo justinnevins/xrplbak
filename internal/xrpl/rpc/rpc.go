@@ -27,27 +27,54 @@ type Client struct {
 
 // New builds a client with a 30 second timeout. It never follows a
 // redirect: Go would send the request again, on a 307 or 308 with its
-// body, to a host the operator did not name (F-126). call reports the
-// redirect as an error.
+// body, to a host the operator did not name (F-126).
 func New(url string) *Client {
-	return &Client{URL: url, HTTP: &http.Client{
-		Timeout:       30 * time.Second,
-		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-	}}
+	return &Client{URL: url, HTTP: &http.Client{Timeout: 30 * time.Second, Transport: only200{http.DefaultTransport}}}
 }
 
-// statusError reports an answer that is not HTTP 200. It names hosts only:
-// an --rpc URL can hold a password or an API key, and so can a Location.
-// The redirect target is quoted because the server chose it.
-func (c *Client) statusError(method string, resp *http.Response) error {
-	server := "the server"
+// only200 turns every answer other than HTTP 200 into an error as soon as
+// its headers arrive. http.Client then never sees a redirect, so it cannot
+// follow one, and it does not parse the Location header, which it quotes
+// in its error when the header is malformed. The body is not read: a
+// cut-off or endless one must not hide the status.
+type only200 struct{ next http.RoundTripper }
+
+func (o only200) RoundTrip(req *http.Request) (*http.Response, error) {
+	resp, err := o.next.RoundTrip(req)
+	if err != nil || resp.StatusCode == http.StatusOK {
+		return resp, err
+	}
+	_ = resp.Body.Close()
+	return nil, statusError(resp)
+}
+
+// statusError words an answer that is not HTTP 200. The server chose the
+// Location, so only a plausible host from it is printed, quoted.
+func statusError(resp *http.Response) error {
+	if resp.StatusCode/100 != 3 || resp.Header.Get("Location") == "" {
+		return fmt.Errorf("answered HTTP %d", resp.StatusCode)
+	}
+	const rule = "xrplbak does not follow redirects, so nothing was sent there"
+	loc, err := resp.Location()
+	switch {
+	case err != nil || (loc.Scheme != "http" && loc.Scheme != "https") || loc.Host == "" || len(loc.Host) > maxHostLen:
+		return fmt.Errorf("answered HTTP %d, a redirect to an address that is not usable. %s", resp.StatusCode, rule)
+	case resp.Request != nil && loc.Scheme == resp.Request.URL.Scheme && loc.Host == resp.Request.URL.Host:
+		return fmt.Errorf("answered HTTP %d, a redirect to another address on the same server. %s. Pass the final address with --rpc", resp.StatusCode, rule)
+	}
+	return fmt.Errorf("answered HTTP %d, a redirect to %q. %s. If you trust that server, name it with --rpc", resp.StatusCode, loc.Scheme+"://"+loc.Host, rule)
+}
+
+// maxHostLen is the longest DNS name plus a port.
+const maxHostLen = 253 + 6
+
+// server names the operator's server in an error: the host only, because
+// an --rpc URL can hold a password or an API key.
+func (c *Client) server() string {
 	if u, err := url.Parse(c.URL); err == nil && u.Host != "" {
-		server = u.Host
+		return u.Host
 	}
-	if loc, err := resp.Location(); err == nil && resp.StatusCode/100 == 3 {
-		return fmt.Errorf("rpc %s: %s answered HTTP %d, a redirect to %q. xrplbak does not follow redirects, so nothing was sent there. If you trust that server, name it with --rpc", method, server, resp.StatusCode, loc.Scheme+"://"+loc.Host)
-	}
-	return fmt.Errorf("rpc %s: %s answered HTTP %d", method, server, resp.StatusCode)
+	return "the server"
 }
 
 type rpcResponse struct {
@@ -64,15 +91,20 @@ func (c *Client) call(method string, params map[string]any) (map[string]json.Raw
 	}
 	resp, err := c.HTTP.Post(c.URL, "application/json", bytes.NewReader(body))
 	if err != nil {
-		return nil, fmt.Errorf("rpc %s: %w", method, err)
+		// http.Client's own wrapper prints the whole URL.
+		var ue *url.Error
+		if errors.As(err, &ue) {
+			err = ue.Err
+		}
+		return nil, fmt.Errorf("rpc %s: %s: %w", method, c.server(), err)
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK { // an HTTP client New did not build
+		return nil, fmt.Errorf("rpc %s: %s: %w", method, c.server(), statusError(resp))
+	}
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 64<<20))
 	if err != nil {
-		return nil, err
-	}
-	if resp.StatusCode != 200 {
-		return nil, c.statusError(method, resp)
+		return nil, fmt.Errorf("rpc %s: %s: reading the answer: %w", method, c.server(), err)
 	}
 	var r rpcResponse
 	if err := json.Unmarshal(raw, &r); err != nil {
