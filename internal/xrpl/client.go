@@ -4,10 +4,12 @@
 package xrpl
 
 import (
+	"cmp"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 
 	"github.com/justinnevins/xrplbak/internal/xrpl/codec"
 )
@@ -27,6 +29,27 @@ type TxRecord struct {
 	Memos       []codec.Memo
 	// Raw is the transaction JSON as returned, kept for the dump file.
 	Raw json.RawMessage
+}
+
+// SortOldestFirst puts account's records in the order the ledger applied
+// them: by ledger, then by account sequence. A transaction sent with a
+// ticket has Sequence 0 and says nothing about its place, so a ledger that
+// holds one of this account keeps the order the records came in. Records of
+// other accounts, which account_tx also returns, take no part in this.
+func SortOldestFirst(txs []TxRecord, account string) {
+	slices.SortStableFunc(txs, func(a, b TxRecord) int { return cmp.Compare(a.LedgerIndex, b.LedgerIndex) })
+	for len(txs) > 0 {
+		n := 1
+		ticket := txs[0].Account == account && txs[0].Sequence == 0
+		for n < len(txs) && txs[n].LedgerIndex == txs[0].LedgerIndex {
+			ticket = ticket || txs[n].Account == account && txs[n].Sequence == 0
+			n++
+		}
+		if !ticket {
+			slices.SortStableFunc(txs[:n], func(a, b TxRecord) int { return cmp.Compare(a.Sequence, b.Sequence) })
+		}
+		txs = txs[n:]
+	}
 }
 
 // Range is the ledger span a search actually covered.

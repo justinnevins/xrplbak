@@ -18,6 +18,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 
@@ -73,8 +74,10 @@ type Result struct {
 	Latest     *Candidate
 	Warnings   []string
 	Rejected   int // manifests that failed authentication
-	// RejectedAfter counts rejected manifests that landed after Latest.
-	// One of them may be a newer backup this key cannot open.
+	// RejectedAfter counts rejected manifests that landed after Latest, or
+	// in the same ledger. One of them may be a newer backup this key cannot
+	// open. An incomplete manifest is not counted: an interrupted backup
+	// leaves one, and that must not make StaleTombstone refuse.
 	RejectedAfter int
 	// Conflict is set, and Latest left nil, when two different backups
 	// authenticate at the newest (epoch, seq). The tool never picks one.
@@ -134,6 +137,10 @@ func Run(c xrpl.Client, keys Keys, account string, epochHint uint32) (*Result, e
 		return nil, fmt.Errorf("account_tx for %s: %w", account, err)
 	}
 	res.Range = rng
+	// The first landing of a manifest part is the one that counts, so the
+	// result must not depend on the order the client lists them in (F-123).
+	txs = slices.Clone(txs)
+	xrpl.SortOldestFirst(txs, account)
 	sc := scanManifests(txs, account)
 	pending := openSets(res, keys, sc, epochHint, floor)
 	pending = searchUpward(res, keys, sc, pending, epochHint)
@@ -145,6 +152,7 @@ func Run(c xrpl.Client, keys Keys, account string, epochHint uint32) (*Result, e
 	selectLatest(res)
 	anchorFindings(res)
 	rejectedWarnings(res, rejectedLedgers)
+	incompleteWarnings(res, sc)
 	return res, nil
 }
 
@@ -188,14 +196,15 @@ type setKey struct {
 type manifestScan struct {
 	sets      map[setKey]*partSet
 	order     []setKey
-	oversized map[setKey]uint16
+	oversized []setKey // each once, in ledger order
 }
 
 // scanManifests groups manifest parts by (backup_id, nonce prefix, part
 // count). Every ciphertext seen for an index is kept, so a later junk memo
 // cannot shadow a real part.
 func scanManifests(txs []xrpl.TxRecord, account string) *manifestScan {
-	sc := &manifestScan{sets: map[setKey]*partSet{}, oversized: map[setKey]uint16{}}
+	sc := &manifestScan{sets: map[setKey]*partSet{}}
+	seen := map[setKey]bool{}
 	for _, t := range txs {
 		if t.Account != account || t.Result != "tesSUCCESS" {
 			continue
@@ -208,7 +217,10 @@ func scanManifests(txs []xrpl.TxRecord, account string) *manifestScan {
 			if p.Total > chunk.MaxManifestParts {
 				// Never opened: say so, rather than let an older backup
 				// pass as the newest.
-				sc.oversized[setKey{p.BackupID, p.Nonce, p.Total}] = p.Total
+				if k := (setKey{p.BackupID, p.Nonce, p.Total}); !seen[k] {
+					seen[k] = true
+					sc.oversized = append(sc.oversized, k)
+				}
 				continue
 			}
 			k := setKey{p.BackupID, p.Nonce, p.Total}
@@ -225,14 +237,13 @@ func scanManifests(txs []xrpl.TxRecord, account string) *manifestScan {
 }
 
 // openSets tries every complete set in the first probe window and returns
-// the sets that did not open.
+// the complete sets that did not open.
 func openSets(res *Result, keys Keys, sc *manifestScan, epochHint, floor uint32) []setKey {
 	var pending []setKey
 	for _, k := range sc.order {
 		ps := sc.sets[k]
-		if int(ps.total) != len(ps.parts) {
-			res.Warnings = append(res.Warnings, fmt.Sprintf("manifest %s: only %d of %d parts in searched range", hex.EncodeToString(k.id[:8]), len(ps.parts), ps.total))
-			continue
+		if !ps.complete() {
+			continue // incompleteWarnings reports it
 		}
 		cand, ok := openManifest(keys, k.id, k.nonce[:], ps, probeOrder(epochHint, floor))
 		if !ok {
@@ -286,9 +297,9 @@ func searchUpward(res *Result, keys Keys, sc *manifestScan, pending []setKey, ep
 // ledger each unopened one landed in.
 func countRejected(res *Result, sc *manifestScan, pending []setKey) []uint32 {
 	var rejectedLedgers []uint32
-	for k, total := range sc.oversized {
+	for _, k := range sc.oversized {
 		res.Rejected++
-		res.Warnings = append(res.Warnings, fmt.Sprintf("manifest %s has %d parts, above the limit of %d, and was not opened; it may be a newer backup made by a tool without this limit, or junk from someone holding the writer key", hex.EncodeToString(k.id[:8]), total, chunk.MaxManifestParts))
+		res.Warnings = append(res.Warnings, fmt.Sprintf("manifest %s has %d parts, above the limit of %d, and was not opened; it may be a newer backup made by a tool without this limit, or junk from someone holding the writer key", hex.EncodeToString(k.id[:8]), k.total, chunk.MaxManifestParts))
 	}
 	for _, k := range pending {
 		res.Rejected++
@@ -413,13 +424,54 @@ func rejectedWarnings(res *Result, rejectedLedgers []uint32) {
 	}
 	if res.Latest != nil {
 		for _, l := range rejectedLedgers {
-			if l == 0 || res.Latest.Ledger == 0 || l > res.Latest.Ledger {
+			if landedAfter(l, res.Latest) {
 				res.RejectedAfter++
 			}
 		}
 	}
 	if res.RejectedAfter > 0 {
 		res.Warnings = append(res.Warnings, fmt.Sprintf("%d manifest(s) landed after the selected backup (epoch %d seq %d) but do not open with this key. One may be a newer backup from another epoch, or junk from someone holding the writer key. The selected backup may not be the newest. Check with the recovery words, or with the newest key file", res.RejectedAfter, res.Latest.Manifest.Epoch, res.Latest.Manifest.Seq))
+	}
+}
+
+// landedAfter reports whether something in ledger l may have landed after c.
+// The same ledger counts (F-124): with Batch a whole backup lands in one
+// ledger, and a second one can share it. So does an unknown ledger.
+func landedAfter(l uint32, c *Candidate) bool {
+	return l == 0 || c.Ledger == 0 || l >= c.Ledger
+}
+
+// incompleteWarnings reports manifests with parts missing. One that landed
+// after the selected backup is a newer backup that was cut off, or that
+// this history does not hold in full: the older backup is still used, with
+// a warning that says so (F-125). It cannot be opened, so its seq is
+// unknown and only where it landed tells. Parts left by a run that was then
+// resumed are not a newer backup: that backup's manifest is there in full.
+func incompleteWarnings(res *Result, sc *manifestScan) {
+	finished := map[[16]byte]bool{}
+	for _, c := range res.Candidates {
+		finished[c.BackupID] = true
+	}
+	// So does one that is whole and does not open, when it landed late enough
+	// for rejectedWarnings to report it. One that landed earlier is not
+	// reported there, so it must not take this warning away.
+	for k, ps := range sc.sets {
+		if res.Latest != nil && ps.complete() && landedAfter(ps.lastLedger(), res.Latest) {
+			finished[k.id] = true
+		}
+	}
+	for _, k := range sc.order {
+		ps := sc.sets[k]
+		if ps.complete() {
+			continue
+		}
+		id := hex.EncodeToString(k.id[:8])
+		// With AnchorMissing the caller refuses and says why.
+		if c := res.Latest; c != nil && res.AnchorMissing == "" && !finished[k.id] && landedAfter(ps.lastLedger(), c) {
+			res.Warnings = append(res.Warnings, fmt.Sprintf("a newer backup was started but is incomplete: only %d of %d manifest parts of backup %s are in the searched range %d to %d, so it cannot be opened. An interrupted backup run leaves this (the same backup command again, with the same --out folder, finishes it). So does a server without full history, or junk from someone holding the writer key. The newest complete one is %s (epoch %d seq %d); it may not be the newest", len(ps.parts), ps.total, id, res.Range.Min, res.Range.Max, c.Manifest.BackupID[:16], c.Manifest.Epoch, c.Manifest.Seq))
+			continue
+		}
+		res.Warnings = append(res.Warnings, fmt.Sprintf("manifest %s: only %d of %d parts in searched range", id, len(ps.parts), ps.total))
 	}
 }
 
@@ -433,6 +485,9 @@ type partSet struct {
 	total uint16
 	parts map[uint16][]memoPart
 }
+
+// complete reports whether every part of the set was found.
+func (ps *partSet) complete() bool { return int(ps.total) == len(ps.parts) }
 
 // lastLedger is the newest ledger any part of the set landed in, or 0 when
 // the source gives no ledger index.
