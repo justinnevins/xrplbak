@@ -418,6 +418,8 @@ type Submitter struct {
 	// anchorSent is the anchor the batched path built, kept to compare
 	// with the DID entry it reads back.
 	anchorSent []byte
+	// confirmed is set once every entry in Dump is the ledger's own answer.
+	confirmed bool
 	// stale and staleDID are what a resumed dump held that this run cannot
 	// use, such as another ledger's transactions. They may be the only copy
 	// of a complete backup, so the file keeps them until the anchor lands.
@@ -510,6 +512,7 @@ func (s *Submitter) Submit(p *Plan) error {
 	if err != nil {
 		return err
 	}
+	s.confirmed = true
 
 	m := p.Manifest
 	if s.Batch {
@@ -678,18 +681,43 @@ func (s *Submitter) reusableManifest(p *Plan, recorded map[string]dump.Tx, manif
 func (s *Submitter) dropManifestParts(p *Plan) {
 	var kept []dump.Tx
 	for _, t := range s.Dump.Txs {
-		rec, err := xrpl.ParseTxJSON(t.TxJSON, nil)
-		parts := manifestPartsByNonce{}
-		if err == nil {
-			credit(p, t, rec.Memos, map[string]dump.Tx{}, parts)
-		}
-		if len(parts) == 0 {
+		if len(partsIn(p, t)) == 0 {
 			kept = append(kept, t)
 		} else {
 			s.stale = append(s.stale, t)
 		}
 	}
 	s.Dump.Txs = kept
+}
+
+// partsIn returns p's manifest parts that the dump entry t carries.
+func partsIn(p *Plan, t dump.Tx) manifestPartsByNonce {
+	parts := manifestPartsByNonce{}
+	if rec, err := xrpl.ParseTxJSON(t.TxJSON, nil); err == nil {
+		credit(p, t, rec.Memos, map[string]dump.Tx{}, parts)
+	}
+	return parts
+}
+
+// ManifestLanded reports whether the ledger holds p's whole manifest, sent
+// or confirmed by this run. From then on discovery finds the backup, anchor or
+// not, and the next plan is a new backup rather than a resume.
+func (s *Submitter) ManifestLanded(p *Plan) bool {
+	if !s.confirmed {
+		return false
+	}
+	all := manifestPartsByNonce{}
+	for _, t := range s.Dump.Txs {
+		for nonce, parts := range partsIn(p, t) {
+			if all[nonce] == nil {
+				all[nonce] = map[uint16]landed{}
+			}
+			for i, l := range parts {
+				all[nonce][i] = l
+			}
+		}
+	}
+	return landedManifest(all)
 }
 
 // credit records what the ledger's memos for t carry for p: chunks by
