@@ -11,6 +11,7 @@ import (
 	"io"
 	"math"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -24,9 +25,29 @@ type Client struct {
 	HTTP *http.Client
 }
 
-// New builds a client with a 30 second timeout.
+// New builds a client with a 30 second timeout. It never follows a
+// redirect: Go would send the request again, on a 307 or 308 with its
+// body, to a host the operator did not name (F-126). call reports the
+// redirect as an error.
 func New(url string) *Client {
-	return &Client{URL: url, HTTP: &http.Client{Timeout: 30 * time.Second}}
+	return &Client{URL: url, HTTP: &http.Client{
+		Timeout:       30 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}}
+}
+
+// statusError reports an answer that is not HTTP 200. It names hosts only:
+// an --rpc URL can hold a password or an API key, and so can a Location.
+// The redirect target is quoted because the server chose it.
+func (c *Client) statusError(method string, resp *http.Response) error {
+	server := "the server"
+	if u, err := url.Parse(c.URL); err == nil && u.Host != "" {
+		server = u.Host
+	}
+	if loc, err := resp.Location(); err == nil && resp.StatusCode/100 == 3 {
+		return fmt.Errorf("rpc %s: %s answered HTTP %d, a redirect to %q. xrplbak does not follow redirects, so nothing was sent there. If you trust that server, name it with --rpc", method, server, resp.StatusCode, loc.Scheme+"://"+loc.Host)
+	}
+	return fmt.Errorf("rpc %s: %s answered HTTP %d", method, server, resp.StatusCode)
 }
 
 type rpcResponse struct {
@@ -51,7 +72,7 @@ func (c *Client) call(method string, params map[string]any) (map[string]json.Raw
 		return nil, err
 	}
 	if resp.StatusCode != 200 {
-		return nil, fmt.Errorf("rpc %s: HTTP %d", method, resp.StatusCode)
+		return nil, c.statusError(method, resp)
 	}
 	var r rpcResponse
 	if err := json.Unmarshal(raw, &r); err != nil {
