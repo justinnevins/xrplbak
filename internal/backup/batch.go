@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/justinnevins/xrplbak/internal/anchor"
+	"github.com/justinnevins/xrplbak/internal/discover"
 	"github.com/justinnevins/xrplbak/internal/dump"
 	"github.com/justinnevins/xrplbak/internal/manifest"
 	"github.com/justinnevins/xrplbak/internal/xrpl"
@@ -48,9 +49,9 @@ type batchItem struct {
 	tx    *codec.Tx
 }
 
-// submitBatched is Submit's batched path. recorded and manifestParts come
-// from the dump, so a resumed run does not resend what already landed.
-func (s *Submitter) submitBatched(p *Plan, recorded map[string]dump.Tx, manifestParts manifestPartsByNonce) error {
+// submitBatched is Submit's batched path. recorded and reuse come from
+// resumeState, so a resumed run does not resend what already landed.
+func (s *Submitter) submitBatched(p *Plan, recorded map[string]dump.Tx, reuse *discover.Candidate) error {
 	// Chunks already on the ledger keep their recorded hash and ledger.
 	var pending []int
 	for i := range p.ChunkMemos {
@@ -61,12 +62,9 @@ func (s *Submitter) submitBatched(p *Plan, recorded map[string]dump.Tx, manifest
 
 	// A complete manifest already on the ledger is reused as is; only the
 	// anchor is left, and a batch cannot carry one transaction.
-	if first, ok := landedManifest(manifestParts); ok {
-		if len(pending) > 0 {
-			return errors.New("the dump records a complete manifest but not every chunk it names; refusing to guess. Start a new backup")
-		}
-		s.Log("manifest already on ledger (tx %s)", first.tx.Hash)
-		return s.sendAnchor(p, first.tx.Hash, first.tx.LedgerIndex)
+	if reuse != nil {
+		s.Log("manifest already on ledger (tx %s)", reuse.TxHash)
+		return s.sendAnchor(p, reuse.TxHash, reuse.Ledger)
 	}
 
 	k, err := s.draftParts(p, pending)

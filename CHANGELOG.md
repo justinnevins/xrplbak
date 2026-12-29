@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Fix: a backup resumed from a damaged or foreign progress file could exit 0, pass its read-back, and write a dump file that `verify --dump` refuses, while naming it the offline restore source. The copy on the ledger was right; the dump was not. A resume now rebuilds the dump from the ledger's own records, drops what this ledger does not hold, and fetches a chunk the manifest names but the file lost. Every `backup --submit` now also checks that the dump file on disk restores with the bundle before it reports Done. If it does not, the run stops with exit 5.
+
 ## v1.1.12 (2026-12-17)
 
 - Fix: `verify` and `restore` did not look for `xrplbak.key` next to the config, though the README says the key file is found there. With the key in `/etc/xrpld` they asked for the 24 recovery words. They now look in the working directory, then next to the config, and print the key file they use. When `--account` names an account that is not the key file's, the key next to the config is left alone and the words are asked for. When that key file cannot be opened, the run stops and names `--words-file`.

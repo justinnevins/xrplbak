@@ -253,3 +253,38 @@ func TestF128DumpThatDoesNotVerifyIsNotReportedDone(t *testing.T) {
 		}
 	})
 }
+
+// The ledger holds the manifest but not a chunk it names, so the resume
+// seals a new manifest. The dump must not keep the old one: an offline
+// restore would find it first and miss the chunk.
+func TestF128ResealedManifestReplacesTheOldOneInTheDump(t *testing.T) {
+	eachBatchMode(t, func(t *testing.T, batch string) {
+		noSleep(t)
+		w := newWorld(t, 76)
+		l := emptyLedger(w)
+		out := t.TempDir()
+		_, err := submitSeq1(t, w, l, "off", out)
+		must(t, err)
+		d, err := dump.Load(onlyFile(t, out, ".dump.json"))
+		must(t, err)
+		for i := range l.Txs {
+			if l.Txs[i].Hash == d.Txs[0].Hash {
+				l.Txs[i].Result = "tecINSUFFICIENT_FEE"
+			}
+		}
+		// The dump still lists the chunk; the ledger says it failed.
+		l.Batch = batch == "on"
+		log, err := submitSeq1(t, w, l, batch, out)
+		if batch == "on" {
+			// The batched path never works around a manifest it cannot reuse.
+			if exitCode(err) == exitOK || !strings.Contains(err.Error(), "refusing to guess") {
+				t.Fatalf("want the refusal, got %v\n%s", err, log)
+			}
+			return
+		}
+		must(t, err)
+		if r := verifyWrittenDump(t, w, out); r.code != exitOK {
+			t.Fatalf("backup exit 0, but its dump fails verify: exit %d\n%s", r.code, r.out)
+		}
+	})
+}

@@ -588,8 +588,8 @@ func confirmSubmit(client xrpl.Client, source string, writer *sign.Key, batch st
 }
 
 // runSubmit sends the backup, resuming from a dump of the same backup
-// when one is there, deletes the anchor when asked, and writes the
-// bundle. It returns the dump path.
+// when one is there, deletes the anchor when asked, writes the bundle, and
+// checks that the dump file restores with it. It returns the dump path.
 func runSubmit(o backup.Options, p *backup.Plan, client xrpl.Client, writer *sign.Key, out string, maxFee uint64, deleteAnchor, useBatch bool, attestMemo, delegMemo *codec.Memo, x submitExtras) (string, error) {
 	if err := os.MkdirAll(out, 0o700); err != nil {
 		return "", err
@@ -618,6 +618,11 @@ func runSubmit(o backup.Options, p *backup.Plan, client xrpl.Client, writer *sig
 	}
 	if err := writeBundle(p, out); err != nil {
 		return "", err
+	}
+	if !p.Manifest.Tombstone {
+		if err := checkDump(dumpPath, o.Key, writer.Address(), p); err != nil {
+			return "", fail(exitIncomplete, "the backup was submitted, but its dump file %s does not restore it: %v. Do not keep that file as a restore source. Check the ledger copy with verify --rpc, then run backup again for a dump that verifies", dumpPath, err)
+		}
 	}
 	return dumpPath, nil
 }
