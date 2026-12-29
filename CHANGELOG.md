@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- Fix: a backup resumed from a damaged or foreign progress file could exit 0, pass its read-back, and write a dump file that `verify --dump` refuses, while naming it the offline restore source. The copy on the ledger was right; the dump was not. A resume now rebuilds the dump from the ledger's own records, drops what this ledger does not hold, and fetches a chunk the manifest names but the file lost. Every `backup --submit` now also checks that the dump file on disk restores with the bundle before it reports Done. If it does not, the run stops with exit 5.
+- Fix: a backup resumed from a damaged or foreign progress file could exit 0, pass its read-back, and write a dump file that `verify --dump` refuses, while naming it the offline restore source. The copy on the ledger was right; the dump was not. A resume now rebuilds the dump from the ledger's own records, drops what this ledger does not hold once the new backup is complete, and fetches a chunk the manifest names but the file lost. Every `backup --submit` now also checks that the dump file on disk restores with the bundle before it reports Done. If it does not, the run stops with exit 5.
 
 ## v1.1.12 (2026-12-17)
 

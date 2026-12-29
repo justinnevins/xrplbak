@@ -314,8 +314,7 @@ func (s *Submitter) finishBatched(p *Plan, recs []xrpl.TxRecord, ledger uint32) 
 	if s.anchorSent != nil && !bytes.Equal(data, s.anchorSent) {
 		return errors.New("anchor batch validated but the DID entry on the ledger is not the anchor this run sent. Run \"xrplbak verify\" against a server you trust before you rely on this backup")
 	}
-	s.Dump.DID = &dump.DID{LedgerIndex: ledger, Data: strings.ToUpper(hex.EncodeToString(data))}
-	return s.saveDump()
+	return s.recordAnchor(ledger, data)
 }
 
 // sendAnchor is the sequential anchor, used when a resumed run finds the
@@ -330,8 +329,7 @@ func (s *Submitter) sendAnchor(p *Plan, manifestHash string, manifestLedger uint
 	if err != nil {
 		return fmt.Errorf("anchor: %w", err)
 	}
-	s.Dump.DID = &dump.DID{LedgerIndex: ledger, Data: strings.ToUpper(hex.EncodeToString(data))}
-	return s.saveDump()
+	return s.recordAnchor(ledger, data)
 }
 
 // BaseFees counts the base fees a run with c chunks and k manifest parts
