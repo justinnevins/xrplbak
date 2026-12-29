@@ -494,7 +494,15 @@ func writeBundle(p *backup.Plan, out string) error {
 		return err
 	}
 	path := filepath.Join(out, p.Manifest.BackupID+".bundle")
-	if err := os.WriteFile(path, p.Bundle, 0o600); err != nil {
+	// Written beside the target and renamed over it, like the dump: a full
+	// disk must not cut off a good bundle an earlier run left here.
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, p.Bundle, 0o600); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
 		return err
 	}
 	fmt.Fprintf(stdout, "  bundle written: %s\n", path)
@@ -617,10 +625,12 @@ func runSubmit(o backup.Options, p *backup.Plan, client xrpl.Client, writer *sig
 		case s.ManifestLanded(p):
 			// Discovery finds this backup without its anchor, so the next
 			// plan starts above it.
-			fmt.Fprintf(stdout, "  every part of this backup is on the ledger; only its DID anchor is not confirmed. Its transactions are saved in %s\n", dumpPath)
+			fmt.Fprintf(stdout, "  every part of this backup is on the ledger; only its DID anchor is not confirmed. Keep its bundle: %s\n", filepath.Join(out, p.Manifest.BackupID+".bundle"))
 			fmt.Fprintln(stdout, "  running the same command again starts a new backup at the next seq; it does not resume this one")
 		case s.Dump != nil && len(s.Dump.Txs) > 0:
-			fmt.Fprintf(stdout, "  partial progress saved in %s; re-run the same command to resume\n", dumpPath)
+			// The transaction that failed here may have landed after all,
+			// and it may have been the last one the backup needed.
+			fmt.Fprintf(stdout, "  partial progress saved in %s; re-run the same command: it resumes, or starts a new backup at the next seq if the rest landed after all\n", dumpPath)
 		}
 		return "", fail(exitNetwork, "%v", err)
 	}

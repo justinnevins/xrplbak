@@ -90,7 +90,7 @@ func TestF127RunCutBeforeTheManifestStillSaysResume(t *testing.T) {
 	if err == nil {
 		t.Fatal("setup: the run must fail")
 	}
-	if !strings.Contains(log, "re-run the same command to resume") || strings.Contains(log, "at the next seq") {
+	if !strings.Contains(log, "re-run the same command") || strings.Contains(log, "every part of this backup is on the ledger") {
 		t.Errorf("a run that can be resumed must say so:\n%s", log)
 	}
 }
@@ -133,5 +133,74 @@ func TestF127UnconfirmedManifestIsNotCalledLanded(t *testing.T) {
 	}
 	if strings.Contains(log, "every part of this backup is on the ledger") {
 		t.Errorf("the output vouches for a ledger it could not read:\n%s", log)
+	}
+}
+
+// losesReply applies submit number n on the ledger, then loses the reply
+// and the connection.
+type losesReply struct {
+	*fake.Ledger
+	n int
+}
+
+func (l *losesReply) Submit(b []byte) (string, error) {
+	l.n--
+	if l.n >= 0 {
+		code, err := l.Ledger.Submit(b)
+		if l.n > 0 {
+			return code, err
+		}
+	}
+	return "", errors.New("connection lost")
+}
+
+// The last manifest part landed but its reply was lost, so this run cannot
+// know that the next one is a new backup. The message must cover both.
+func TestF127LostReplyDoesNotPromiseAResume(t *testing.T) {
+	noSleep(t)
+	w := newWorld(t, 86)
+	l := emptyLedger(w)
+	log, err := submitSeq1(t, w, &losesReply{l, len(w.plan.Chunks) + w.plan.ManifestParts}, "off", t.TempDir())
+	if err == nil {
+		t.Fatal("setup: the run must fail")
+	}
+	seq, _, _, err := backup.NextSeq(l, w.key, w.writer.Address())
+	must(t, err)
+	if seq != 2 {
+		t.Fatalf("setup: the next run plans seq %d, want 2", seq)
+	}
+	if !strings.Contains(log, "it resumes, or starts a new backup at the next seq") {
+		t.Errorf("the output does not say the next run may be a new backup:\n%s", log)
+	}
+}
+
+// breaksSave makes the dump file unwritable once submit number n is sent.
+type breaksSave struct {
+	*fake.Ledger
+	out string
+	n   int
+	t   *testing.T
+}
+
+func (b *breaksSave) Submit(blob []byte) (string, error) {
+	b.n--
+	if b.n == 0 {
+		must(b.t, os.Mkdir(onlyFile(b.t, b.out, ".dump.json")+".tmp", 0o700))
+	}
+	return b.Ledger.Submit(blob)
+}
+
+// The manifest landed but the dump could not be saved. The output must not
+// say that the dump holds it.
+func TestF127FailedSaveIsNotCalledSaved(t *testing.T) {
+	noSleep(t)
+	w := newWorld(t, 87)
+	out := t.TempDir()
+	log, err := submitSeq1(t, w, &breaksSave{emptyLedger(w), out, len(w.plan.Chunks) + w.plan.ManifestParts, t}, "off", out)
+	if err == nil {
+		t.Fatal("setup: the run must fail")
+	}
+	if strings.Contains(log, "saved in") {
+		t.Errorf("the output says the dump was saved; it was not:\n%s", log)
 	}
 }
