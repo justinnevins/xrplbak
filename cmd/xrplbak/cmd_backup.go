@@ -587,9 +587,10 @@ func confirmSubmit(client xrpl.Client, source string, writer *sign.Key, batch st
 	return useBatch, nil
 }
 
-// runSubmit sends the backup, resuming from a dump of the same backup
-// when one is there, deletes the anchor when asked, writes the bundle, and
-// checks that the dump file restores with it. It returns the dump path.
+// runSubmit writes the bundle, sends the backup, resuming from a dump of
+// the same backup when one is there, deletes the anchor when asked, and
+// checks that the dump file restores with the bundle. It returns the dump
+// path.
 func runSubmit(o backup.Options, p *backup.Plan, client xrpl.Client, writer *sign.Key, out string, maxFee uint64, deleteAnchor, useBatch bool, attestMemo, delegMemo *codec.Memo, x submitExtras) (string, error) {
 	if err := os.MkdirAll(out, 0o700); err != nil {
 		return "", err
@@ -604,8 +605,21 @@ func runSubmit(o backup.Options, p *backup.Plan, client xrpl.Client, writer *sig
 		s.Dump = prev
 		fmt.Fprintf(stdout, "  resuming from %s (%d transaction(s) already validated)\n", dumpPath, len(prev.Txs))
 	}
+	// The bundle holds what never goes on the ledger, so it is on disk
+	// before the first transaction is sent, as after a dry run. The same
+	// backup id always seals to the same bytes, so a resume rewrites it
+	// unchanged.
+	if err := writeBundle(p, out); err != nil {
+		return "", err
+	}
 	if err := s.Submit(p); err != nil {
-		if s.Dump != nil && len(s.Dump.Txs) > 0 {
+		switch {
+		case s.ManifestLanded(p):
+			// Discovery finds this backup without its anchor, so the next
+			// plan starts above it.
+			fmt.Fprintf(stdout, "  every part of this backup is on the ledger; only its DID anchor is not confirmed. Its transactions are saved in %s\n", dumpPath)
+			fmt.Fprintln(stdout, "  running the same command again starts a new backup at the next seq; it does not resume this one")
+		case s.Dump != nil && len(s.Dump.Txs) > 0:
 			fmt.Fprintf(stdout, "  partial progress saved in %s; re-run the same command to resume\n", dumpPath)
 		}
 		return "", fail(exitNetwork, "%v", err)
@@ -615,9 +629,6 @@ func runSubmit(o backup.Options, p *backup.Plan, client xrpl.Client, writer *sig
 		if err := s.DeleteAnchor(); err != nil {
 			return "", fail(exitNetwork, "%v", err)
 		}
-	}
-	if err := writeBundle(p, out); err != nil {
-		return "", err
 	}
 	if !p.Manifest.Tombstone {
 		if err := checkDump(dumpPath, o.Key, writer.Address(), p); err != nil {

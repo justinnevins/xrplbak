@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -8,6 +9,7 @@ import (
 
 	"github.com/justinnevins/xrplbak/internal/backup"
 	"github.com/justinnevins/xrplbak/internal/testsupport/fake"
+	"github.com/justinnevins/xrplbak/internal/xrpl"
 )
 
 // F-127: submit wrote the bundle only after the anchor landed. A run that
@@ -108,5 +110,28 @@ func TestF127NothingIsSentWhenTheBundleCannotBeWritten(t *testing.T) {
 	}
 	if l.Submitted != 0 {
 		t.Errorf("%d transaction(s) sent for a backup whose bundle could not be written", l.Submitted)
+	}
+}
+
+// lookupsDown answers every transaction lookup with a network error.
+type lookupsDown struct{ *fake.Ledger }
+
+func (lookupsDown) Tx(string) (*xrpl.TxRecord, error) { return nil, errors.New("connection refused") }
+
+// The progress file lists the whole manifest, but this run could not ask
+// the ledger about it. The output must not say it is there.
+func TestF127UnconfirmedManifestIsNotCalledLanded(t *testing.T) {
+	noSleep(t)
+	w := newWorld(t, 85)
+	l := emptyLedger(w)
+	out := t.TempDir()
+	_, err := submitSeq1(t, w, l, "off", out)
+	must(t, err)
+	log, err := submitSeq1(t, w, lookupsDown{l}, "off", out)
+	if exitCode(err) != exitNetwork {
+		t.Fatalf("setup: want exit %d, got %v", exitNetwork, err)
+	}
+	if strings.Contains(log, "every part of this backup is on the ledger") {
+		t.Errorf("the output vouches for a ledger it could not read:\n%s", log)
 	}
 }
