@@ -109,9 +109,24 @@ func TestF117RecoveryWordsAsInclude(t *testing.T) {
 		"in JSON":           `{"words":"` + line + `"}`,
 		"pasted twice":      line + "\n" + line + "\n",
 		"UTF-8 with a mark": "\ufeff" + line,
+		// Found in a second review: labels, web pages and terminals.
+		"Word 1: labels":    labelled("Word %d: %s\n", words),
+		"word1= labels":     labelled("word%d=%s\n", words),
+		"HTML list":         labelled("<li id=\"%d\">%s</li>\n", words),
+		"JSON with escapes": `{"note":"` + strings.Join(words, `\n`) + `"}`,
+		"terminal colors":   labelled("%2d. \x1b[1m%s\x1b[0m\n", words),
 	} {
 		t.Run(name, func(t *testing.T) { wantRefused(t, includeFile(t, w, []byte(body)), "24 recovery words") })
 	}
+}
+
+// labelled writes each word with its number in the given form.
+func labelled(form string, words []string) string {
+	var b strings.Builder
+	for i, w := range words {
+		fmt.Fprintf(&b, form, i+1, w)
+	}
+	return b.String()
 }
 
 // F-117: a share has a checksum, so it is recognized wherever it stands.
@@ -149,6 +164,14 @@ func TestF117RecoveryShareAsInclude(t *testing.T) {
 		"HTML":                "<td>" + s + "</td>",
 		"spaces, then a name": "share 2 of 3: " + strings.ReplaceAll(s, "-", " ") + " (Ann)\n",
 		"wrapped in a group":  "Shares\n  share 2 of 3:  " + s[:mid+3] + "\n" + s[mid+3:] + "\nend\n",
+		// Found in a second review: word processors and quoted mail.
+		"non-breaking hyphens": strings.ReplaceAll(s, "-", "\u2011"),
+		"en dashes":            strings.ReplaceAll(s, "-", "\u2013"),
+		"non-breaking spaces":  strings.ReplaceAll(s, "-", "\u00a0"),
+		"italics":              "_" + s + "_",
+		"JSON with escapes":    `{"note":"mine\n` + s + `\nend"}`,
+		"terminal colors":      "\x1b[1m" + s + "\x1b[0m",
+		"wrapped, quoted":      "> share 2 of 3:  " + s[:mid+3] + "\n> " + s[mid+3:] + "\n",
 	} {
 		t.Run(name, func(t *testing.T) { wantRefused(t, includeFile(t, w, []byte(body)), "recovery share") })
 	}
@@ -159,6 +182,8 @@ func TestF117RecoveryShareAsInclude(t *testing.T) {
 func TestF117OrdinaryIncludesStillWork(t *testing.T) {
 	w := newWorld(t, 120)
 	words := w.root.ToWords()
+	sorted := slices.Clone(words)
+	slices.Sort(sorted)
 	backwards := slices.Clone(words)
 	slices.Reverse(backwards)
 	shares, err := w.root.Split(3, 2)
@@ -177,12 +202,16 @@ func TestF117OrdinaryIncludesStillWork(t *testing.T) {
 		"25 words, not a key":     []byte(strings.Join(backwards, " ") + " zoo"),
 		"a word list":             []byte(strings.Join(slices.Repeat(backwards, 20), "\n")),
 		"24 words, one not BIP39": []byte(strings.Join(words[:23], " ") + " rippled"),
-		"a config":                cfg,
-		"magic later in a file":   []byte("# XBKK is the key file magic\n"),
-		"a bundle":                w.plan.Bundle,
-		"base32 without a sum":    broken,
-		"sha256 sums":             []byte(strings.Repeat("0123456789abcdef", 4) + "  file.txt\n"),
-		"a systemd unit":          []byte("[Unit]\nDescription=xrpld\nAfter=network-online.target\n\n[Service]\nExecStart=/usr/bin/xrpld\nRestart=on-failure\n"),
+		// Found in a second review: status words are BIP39 words too.
+		"a status per hour":     []byte(hours("normal")),
+		"changing statuses":     []byte(hours("normal", "ready", "error", "online", "idle", "pass")),
+		"a dictionary page":     []byte("Page 3\n" + strings.Join(sorted, "\n") + "\n"),
+		"a config":              cfg,
+		"magic later in a file": []byte("# XBKK is the key file magic\n"),
+		"a bundle":              w.plan.Bundle,
+		"base32 without a sum":  broken,
+		"sha256 sums":           []byte(strings.Repeat("0123456789abcdef", 4) + "  file.txt\n"),
+		"a systemd unit":        []byte("[Unit]\nDescription=xrpld\nAfter=network-online.target\n\n[Service]\nExecStart=/usr/bin/xrpld\nRestart=on-failure\n"),
 	} {
 		t.Run(name, func(t *testing.T) {
 			if r := includeFile(t, w, body); r.code != exitOK {
@@ -208,34 +237,75 @@ func TestF117OrdinaryIncludesStillWork(t *testing.T) {
 	}
 }
 
-// Found in review: a share's checksum has 16 bits, so trying every run of 61
-// characters refuses large ordinary files by chance. These have a million
-// such runs. Only text laid out like a share may be tried.
-func TestF117LargeFilesAreNotRefusedByChance(t *testing.T) {
+// hours is one status line for each hour of a day.
+func hours(states ...string) string {
+	var b strings.Builder
+	for h := range 24 {
+		fmt.Fprintf(&b, "%02d:00 %s\n", h, states[h%len(states)])
+	}
+	return b.String()
+}
+
+// Found in review: a share's checksum has 16 bits, so a file with many
+// candidates is refused by chance, and there is no override. Each shape is
+// tried as many small files and as one large file.
+func TestF117NoFileIsRefusedByChance(t *testing.T) {
 	r := rand.New(rand.NewSource(117))
-	const n = 200_000
+	id := func(n int) string {
+		b := make([]byte, n)
+		for i := range b {
+			b[i] = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"[r.Intn(32)]
+		}
+		return string(b)
+	}
+	sevens := func(cell func() string, last func() string) string {
+		var b strings.Builder
+		for range 8 {
+			b.WriteString(cell() + " ")
+		}
+		return b.String() + last() + "\n"
+	}
+	counter := func() string { return fmt.Sprintf("1%06d", r.Intn(1e6)) }
+	states := []string{"normal", "critical", "ready", "error", "idle", "online", "true", "pass"}
 	for name, line := range map[string]func() string{
 		"trace log": func() string {
 			return fmt.Sprintf("%013d %016x%016x %016x\n", 1_700_000_000_000+r.Int63n(1e9), r.Uint64(), r.Uint64(), r.Uint64())
 		},
-		"61 digits": func() string { return fmt.Sprintf("2026%057d\n", r.Uint64()) },
-		"61 hex": func() string {
-			return fmt.Sprintf("1%015x%015x%015x%015x\n", r.Int63(), r.Int63(), r.Int63(), r.Int63())[:61] + "\n"
+		"61 digits":           func() string { return fmt.Sprintf("2026%057d\n", r.Uint64()) },
+		"counters, a number":  func() string { return sevens(counter, func() string { return fmt.Sprintf("%05d", r.Intn(1e5)) }) },
+		"counters, a state":   func() string { return sevens(counter, func() string { return "READY" }) },
+		"serial numbers":      func() string { return id(7) + "\n" },
+		"serial numbers, row": func() string { return id(7) + " " },
+		"status log": func() string {
+			return fmt.Sprintf("2026-12-29 %02d:%02d %s\n", r.Intn(24), r.Intn(60), states[r.Intn(len(states))])
 		},
-		"sha256 lists": func() string {
-			return fmt.Sprintf("%016x%016x%016x%016x  f\n", r.Uint64(), r.Uint64(), r.Uint64(), r.Uint64())
+		"mostly one status": func() string {
+			if r.Intn(24) == 0 {
+				return "12:00 critical\n"
+			}
+			return "12:00 normal\n"
 		},
 	} {
-		var b strings.Builder
-		for i := 0; i < n; i++ {
-			b.WriteString(line())
+		fill := func(size int) []byte {
+			var b strings.Builder
+			for b.Len() < size {
+				b.WriteString(line())
+			}
+			return []byte(b.String())
 		}
+		for i := range 100 {
+			if own := crypto.OwnSecret(fill(30_000)); own != "" {
+				t.Errorf("%s: small file %d refused as %s", name, i, own)
+				break
+			}
+		}
+		big := bytes.Repeat(fill(10<<20), 5)
 		start := time.Now()
-		if own := crypto.OwnSecret([]byte(b.String())); own != "" {
-			t.Errorf("%s: refused as %s", name, own)
+		if own := crypto.OwnSecret(big); own != "" {
+			t.Errorf("%s: large file refused as %s", name, own)
 		}
-		if d := time.Since(start); d > 20*time.Second {
-			t.Errorf("%s: %d MB took %v", name, b.Len()>>20, d)
+		if d := time.Since(start); d > 5*time.Second {
+			t.Errorf("%s: %d MB took %v", name, len(big)>>20, d)
 		}
 	}
 }
