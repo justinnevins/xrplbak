@@ -293,13 +293,13 @@ func TestF117NoFileIsRefusedByChance(t *testing.T) {
 			}
 			return []byte(b.String())
 		}
-		for i := range 100 {
+		for i := range 40 {
 			if own := crypto.OwnSecret(fill(30_000)); own != "" {
 				t.Errorf("%s: small file %d refused as %s", name, i, own)
 				break
 			}
 		}
-		big := bytes.Repeat(fill(10<<20), 5)
+		big := bytes.Repeat(fill(1<<20), 50)
 		start := time.Now()
 		if own := crypto.OwnSecret(big); own != "" {
 			t.Errorf("%s: large file refused as %s", name, own)

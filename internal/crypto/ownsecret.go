@@ -3,63 +3,87 @@ package crypto
 import (
 	"bytes"
 	"regexp"
+	"slices"
 	"strings"
 )
+
+// maxSecretText is the largest text OwnSecret reads for words and shares.
+// A saved copy of a recovery key is a few lines. The limit keeps a chance
+// match out of large logs and tables, and keeps the check fast.
+const maxSecretText = 64 << 10
 
 // OwnSecret names the xrplbak secret that a file holds, or returns "" when
 // it holds none. backup uses it to keep them out of the bundle (F-117).
 //
-// It must not refuse an ordinary file, however large, so it looks only for
-// forms that do not turn up by chance: the first bytes of a key file, the
-// 24 recovery words in a row, and a recovery share in the groups init
-// prints. Other encodings of the same secrets are not recognized.
+// There is no override, so it must not refuse an ordinary file. It looks
+// only for forms that do not turn up by chance: the first bytes of a key
+// file, the 24 recovery words in a row, and a recovery share in the groups
+// init prints. It is a guard against a mistake, not against someone who
+// hides a key: other encodings and larger files pass.
 func OwnSecret(raw []byte) string {
 	if bytes.HasPrefix(raw, keyMagic) || bytes.HasPrefix(raw, wrappedMagic) {
 		return "an xrplbak key file"
 	}
-	text := string(raw)
-	if hasWords(text) {
-		return "the 24 recovery words"
+	if len(raw) > maxSecretText {
+		return ""
 	}
-	// A second look joins the lines, for a share an editor wrapped.
-	if bareShare.MatchString(text) && isShare(text) || findShare(shareForm, text) ||
-		findShare(shareJoined, strings.NewReplacer("\r", "", "\n", "").Replace(text)) {
+	text := terminalColor.ReplaceAllString(plainer.Replace(string(raw)), "")
+	switch {
+	case hasWords(text, ""), hasWords(text, "word"):
+		return "the 24 recovery words"
+	case hasShare(text):
 		return "a recovery share"
 	}
 	return ""
 }
 
-// maxWordRun bounds the longer runs of BIP39 words that hasWords tries. A
-// longer one is a word list, not somebody's copy of a key.
-const maxWordRun = 4 * WordCount
+// plainer undoes what word processors, web pages and JSON do to a copy.
+var plainer = strings.NewReplacer(
+	"\u2010", "-", "\u2011", "-", "\u2012", "-", "\u2013", "-", "\u2014", "-", "\u2212", "-",
+	"\u00a0", " ", "\u202f", " ", "_", " ", `\n`, "\n", `\r`, "\n", `\t`, " ")
+
+var terminalColor = regexp.MustCompile("\x1b\\[[0-9;]*m")
+
+// minDistinct is how many different words a recovery key has at the least.
+// 24 random picks from 2048 words with more than four repeats do not happen.
+// A log that says "normal" or "error" on every line has one or two: those
+// are BIP39 words too.
+const minDistinct = 20
 
 // hasWords looks for the recovery words among the runs of BIP39 words in
-// text, taking digits and punctuation for list numbers and separators.
-// English prose does not hold 24 such words in a row: the list has no "a",
-// "the", "of" or "is". A run of exactly 24 is refused even when its
-// checksum is wrong, because a list with one word copied wrong still gives
-// most of the key away. In a longer run the checksum has to pick them out.
-func hasWords(text string) bool {
+// text. Anything that is not a letter separates words, and so do one and
+// two letters, as in <li> or "w1", and the word skip, for "Word 1:" labels.
+// A run of exactly 24 counts even when its checksum is wrong, because a
+// list with one word copied wrong still gives most of the key away. In a
+// longer run, with a title or a second copy, the checksum has to pick the
+// words out. Words in alphabetical order are a page of a dictionary.
+func hasWords(text, skip string) bool {
 	var run []string
+	isKey := func(w []string) bool {
+		s := slices.Clone(w)
+		slices.Sort(s)
+		return !slices.Equal(s, w) && len(slices.Compact(s)) >= minDistinct
+	}
 	found := func() bool {
 		if len(run) == WordCount {
-			return true
+			return isKey(run)
 		}
-		for i := 0; len(run) <= maxWordRun && i+WordCount <= len(run); i++ {
-			if _, err := FromWords(run[i : i+WordCount]); err == nil {
-				return true
+		for i := 0; i+WordCount <= len(run); i++ {
+			if w := run[i : i+WordCount]; isKey(w) {
+				if _, err := FromWords(w); err == nil {
+					return true
+				}
 			}
 		}
 		return false
 	}
-	for w := range strings.FieldsFuncSeq(text, func(r rune) bool { return !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z') }) {
-		if len(w) <= 8 { // the longest BIP39 word
-			if _, ok := wordIndex[strings.ToLower(w)]; ok {
-				if len(run) <= maxWordRun {
-					run = append(run, w)
-				}
-				continue
-			}
+	for w := range strings.FieldsFuncSeq(strings.ToLower(text), func(r rune) bool { return r < 'a' || r > 'z' }) {
+		if len(w) < 3 || w == skip {
+			continue
+		}
+		if _, ok := wordIndex[w]; ok {
+			run = append(run, w)
+			continue
 		}
 		if found() {
 			return true
@@ -69,40 +93,55 @@ func hasWords(text string) bool {
 	return found()
 }
 
-// shareForm is a share the way init prints it: eight groups of seven and
-// one of five, with hyphens or spaces between them. shareJoined is the same
-// where the next line may have been joined to its end. bareShare is a file
-// that is one share typed without separators. The checksum has only 16
-// bits, so trying every run of 61 characters would refuse a large log by
-// chance.
+// wrap stands for a line end, with the indent or quote marks after it, so
+// that a share an editor wrapped in the middle of a group is still whole.
+const wrap = "\x01"
+
 var (
-	shareForm   = regexp.MustCompile(`\b(?:[0-9A-Za-z]{7}(?:\s*-\s*|\s+)){8}[0-9A-Za-z]{5}\b`)
-	shareJoined = regexp.MustCompile(`\b(?:[0-9A-Za-z]{7}(?:\s*-\s*|\s+)){8}[0-9A-Za-z]{5}`)
-	bareShare   = regexp.MustCompile(`^\s*[0-9A-Za-z]{61}\s*$`)
+	lineEnd = regexp.MustCompile(`\r?\n[ \t>]*`)
+	// shareForm is a share the way init prints it: eight groups of seven
+	// and one of five, with hyphens or spaces between them. bareShare is a
+	// file that is one share typed without separators.
+	shareForm = regexp.MustCompile(`\b(?:(?:[0-9A-Za-z]\x01?){7}(?:[\s\x01]*-[\s\x01]*|[\s\x01]+)){8}(?:[0-9A-Za-z]\x01?){4}[0-9A-Za-z]\b`)
+	bareShare = regexp.MustCompile(`^\s*[0-9A-Za-z]{61}\s*$`)
 )
 
-// findShare reports whether any match of form in text is a share.
-func findShare(form *regexp.Regexp, text string) bool {
-	for {
-		at := form.FindStringIndex(text)
-		if at == nil {
-			return false
-		}
-		if isShare(text[at[0]:at[1]]) {
-			return true
-		}
-		text = text[at[0]+1:]
-		// Do not start inside the word just tried.
-		text = strings.TrimLeft(text, "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz")
+func hasShare(text string) bool {
+	if bareShare.MatchString(text) {
+		return isShare(text)
 	}
+	for _, view := range []string{text, lineEnd.ReplaceAllString(text, wrap)} {
+		for {
+			at := shareForm.FindStringIndex(view)
+			if at == nil {
+				break
+			}
+			if isShare(view[at[0]:at[1]]) {
+				return true
+			}
+			view = view[at[0]+1:]
+		}
+	}
+	return false
 }
 
-// isShare decodes s. A share is random, so one with no letter past F would
-// turn up once in 2^61: that is a table of numbers or short hashes.
+// minLetters is how many letters past F a share has at the least. About
+// half of its 61 characters are; fewer than 12 happens once in millions of
+// shares. A table of counters or short hashes has almost none.
+const minLetters = 12
+
+// isShare decodes s. The checksum has only 16 bits, so it is the last test.
 func isShare(s string) bool {
-	if !strings.ContainsAny(NormalizeShare(s), "GHJKMNPQRSTVWXYZ") {
+	s = strings.ReplaceAll(strings.Join(strings.Fields(s), ""), wrap, "")
+	letters := 0
+	for _, r := range NormalizeShare(s) {
+		if r > 'F' {
+			letters++
+		}
+	}
+	if letters < minLetters {
 		return false
 	}
-	threshold, _, _, err := decodeShare(strings.Join(strings.Fields(s), ""))
+	threshold, _, _, err := decodeShare(s)
 	return err == nil && threshold >= 2 && threshold <= MaxShares
 }
