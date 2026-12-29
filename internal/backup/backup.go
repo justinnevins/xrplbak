@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"time"
 
@@ -894,6 +895,7 @@ func (s *Submitter) feeRate() (*xrpl.ServerState, uint64, error) {
 // send signs, submits, waits for validation, and records the result.
 func (s *Submitter) send(tx *codec.Tx) (hash string, ledger uint32, err error) {
 	s.defaults()
+	out := &sent{what: "tx"}
 	for attempt := 0; attempt < 3; attempt++ {
 		st, fee, err := s.feeRate()
 		if err != nil {
@@ -904,6 +906,13 @@ func (s *Submitter) send(tx *codec.Tx) (hash string, ledger uint32, err error) {
 			return "", 0, fmt.Errorf("account %s does not exist on this network yet. Fund it with at least 1.5 XRP and retry", s.Writer.Address())
 		} else if err != nil {
 			return "", 0, err
+		}
+		if rec, err := s.before(out, acct.Sequence); rec != nil || err != nil {
+			return s.landed(rec, err)
+		}
+		if len(out.hashes) > 0 && acct.Sequence < out.seq {
+			s.Sleep(4 * time.Second) // this server lags
+			continue
 		}
 		if acct.BalanceDrops < 1_200_000+fee {
 			return "", 0, fmt.Errorf("account %s holds %d drops; it needs the 1.2 XRP reserve plus fees", s.Writer.Address(), acct.BalanceDrops)
@@ -929,32 +938,41 @@ func (s *Submitter) send(tx *codec.Tx) (hash string, ledger uint32, err error) {
 		}
 		switch {
 		case code == "tesSUCCESS" || code == "terQUEUED":
+		case code == "tefALREADY" && slices.Contains(out.hashes, hash): // the same copy again
 		case code == "tefPAST_SEQ" || code == "terPRE_SEQ":
+			if code == "terPRE_SEQ" { // the server may hold it and apply it later
+				out.add(hash, tx.Sequence, tx.LastLedgerSequence)
+			}
 			s.Sleep(4 * time.Second)
 			continue
 		default:
 			return "", 0, fmt.Errorf("submit returned %s for tx %s", code, hash)
 		}
-		for i := 0; i < 45; i++ {
-			s.Sleep(2 * time.Second)
-			rec, err := s.Client.Tx(hash)
-			if err == nil && rec.Validated {
-				if rec.Result != "tesSUCCESS" {
-					return "", 0, fmt.Errorf("tx %s validated with result %s", hash, rec.Result)
-				}
-				s.Dump.Txs = append(s.Dump.Txs, dump.Tx{Hash: hash, LedgerIndex: rec.LedgerIndex, Result: rec.Result, TxJSON: rec.Raw})
-				if err := s.saveDump(); err != nil {
-					return "", 0, err
-				}
-				return hash, rec.LedgerIndex, nil
-			}
-			cur, err := s.Client.ServerInfo()
-			if err == nil && cur.ValidatedLedger > tx.LastLedgerSequence {
-				break // expired; resubmit with a fresh sequence
-			}
+		out.add(hash, tx.Sequence, tx.LastLedgerSequence)
+		if rec, err := s.await(out, false); rec != nil || err != nil {
+			return s.landed(rec, err)
 		}
+		// Not on the ledger: try again with a fresh LastLedgerSequence.
+	}
+	if rec, err := s.lastLook(out); rec != nil || err != nil {
+		return s.landed(rec, err)
 	}
 	return "", 0, fmt.Errorf("transaction did not validate after 3 attempts")
+}
+
+// landed records a validated transaction in the dump, or passes err on.
+func (s *Submitter) landed(rec *xrpl.TxRecord, err error) (string, uint32, error) {
+	if err != nil {
+		return "", 0, err
+	}
+	if rec.Result != "tesSUCCESS" {
+		return "", 0, fmt.Errorf("tx %s validated with result %s", rec.Hash, rec.Result)
+	}
+	s.Dump.Txs = append(s.Dump.Txs, dump.Tx{Hash: rec.Hash, LedgerIndex: rec.LedgerIndex, Result: rec.Result, TxJSON: rec.Raw})
+	if err := s.saveDump(); err != nil {
+		return "", 0, err
+	}
+	return rec.Hash, rec.LedgerIndex, nil
 }
 
 // ErrLastSeq: the next seq would wrap to 0 and sort below every older

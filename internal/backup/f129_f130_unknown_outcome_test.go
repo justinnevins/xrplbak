@@ -22,7 +22,7 @@ type flaky struct {
 	account  func(n int, a *xrpl.AccountState) *xrpl.AccountState
 	submits  int
 	submit   func(n int, code string) string
-	still    bool // no ledger closes
+	still    bool // server_info shows no ledger closing
 }
 
 func (f *flaky) Tx(h string) (*xrpl.TxRecord, error) {
@@ -38,7 +38,11 @@ func (f *flaky) ServerInfo() (*xrpl.ServerState, error) {
 	if !f.still {
 		f.Seq++
 	}
-	return f.Ledger.ServerInfo()
+	st, err := f.Ledger.ServerInfo()
+	if f.still && err == nil {
+		st.ValidatedLedger = 1000
+	}
+	return st, err
 }
 
 func (f *flaky) AccountInfo(a string) (*xrpl.AccountState, error) {
@@ -125,6 +129,17 @@ func TestF129FailedLookupsNeverSendTwice(t *testing.T) {
 	})
 }
 
+// Neither lookups nor the account say anything new: one copy is enough.
+func TestF129FailedLookupsAndALaggingAccount(t *testing.T) {
+	bothWays(t, func(t *testing.T, f *flaky, run func() error) {
+		f.tx = func(int, *xrpl.TxRecord, error) (*xrpl.TxRecord, error) { return nil, errDown }
+		f.account = func(_ int, a *xrpl.AccountState) *xrpl.AccountState { a.Sequence = 1; return a }
+		if err := run(); err == nil || !strings.Contains(err.Error(), "outcome is unknown") || f.submits != 1 {
+			t.Errorf("err %v, sent %d", err, f.submits)
+		}
+	})
+}
+
 // Lookups that come back after the last ledger still find the transaction.
 func TestF129LookupsThatRecover(t *testing.T) {
 	bothWays(t, func(t *testing.T, f *flaky, run func() error) {
@@ -174,6 +189,61 @@ func TestF129LaggingAccountToo(t *testing.T) {
 			return a
 		}
 		if err := run(); err != nil || paid(f) != 1 {
+			t.Errorf("err %v, sent %d, paid %d", err, f.submits, paid(f))
+		}
+	})
+}
+
+// The same, until all three attempts are used: the last look finds it.
+func TestF129LaggingAccountToTheEnd(t *testing.T) {
+	bothWays(t, func(t *testing.T, f *flaky, run func() error) {
+		f.tx = func(n int, rec *xrpl.TxRecord, err error) (*xrpl.TxRecord, error) {
+			if n <= 25 {
+				return nil, xrpl.ErrNotFound
+			}
+			return rec, err
+		}
+		f.account = func(n int, a *xrpl.AccountState) *xrpl.AccountState {
+			if n <= 3 {
+				a.Sequence = 1
+			}
+			return a
+		}
+		if err := run(); err != nil || paid(f) != 1 {
+			t.Errorf("err %v, sent %d, paid %d", err, f.submits, paid(f))
+		}
+	})
+}
+
+// An account answer older than the copy already sent is not used to sign.
+func TestF129AccountAnswerFromThePast(t *testing.T) {
+	bothWays(t, func(t *testing.T, f *flaky, run func() error) {
+		for _, a := range f.Accounts {
+			a.Sequence = 7
+		}
+		f.Expire = 1
+		f.account = func(n int, a *xrpl.AccountState) *xrpl.AccountState {
+			if n == 2 {
+				a.Sequence = 6
+			}
+			return a
+		}
+		if err := run(); err != nil || f.submits != 2 || paid(f) != 1 {
+			t.Errorf("err %v, sent %d, paid %d", err, f.submits, paid(f))
+		}
+	})
+}
+
+// terPRE_SEQ: rippled may hold the transaction and apply it later.
+func TestF129HeldTransactionLands(t *testing.T) {
+	bothWays(t, func(t *testing.T, f *flaky, run func() error) {
+		f.submit = func(n int, code string) string {
+			if n == 1 {
+				return "terPRE_SEQ"
+			}
+			return code
+		}
+		if err := run(); err != nil || f.submits != 1 || paid(f) != 1 {
 			t.Errorf("err %v, sent %d, paid %d", err, f.submits, paid(f))
 		}
 	})
