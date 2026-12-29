@@ -1,13 +1,20 @@
 package main
 
 import (
+	"bytes"
+	"fmt"
+	"math/rand"
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 	"unicode/utf16"
 
+	"github.com/justinnevins/xrplbak/internal/backup"
+	"github.com/justinnevins/xrplbak/internal/container"
 	"github.com/justinnevins/xrplbak/internal/crypto"
 	"github.com/justinnevins/xrplbak/internal/testsupport/posix"
 )
@@ -94,7 +101,14 @@ func TestF117RecoveryWordsAsInclude(t *testing.T) {
 		"upper case":          strings.ToUpper(list),
 		"a word is wrong":     strings.Join(wrong, " "),
 		"UTF-16":              string(utf16le(list)),
-		"UTF-8 with a mark":   "\ufeff" + line,
+		// Found in review: init says to keep the account address with the
+		// words, so this is what a saved file looks like.
+		"with the account":  list + "\n  writer account:  " + w.writer.Address() + "\n  epoch:           0\n",
+		"all init prints":   initOutput(t),
+		"under a title":     "Recovery key for the validator\n\n" + list,
+		"in JSON":           `{"words":"` + line + `"}`,
+		"pasted twice":      line + "\n" + line + "\n",
+		"UTF-8 with a mark": "\ufeff" + line,
 	} {
 		t.Run(name, func(t *testing.T) { wantRefused(t, includeFile(t, w, []byte(body)), "24 recovery words") })
 	}
@@ -125,6 +139,16 @@ func TestF117RecoveryShareAsInclude(t *testing.T) {
 		"over two lines":    s[:mid] + "\n" + s[mid:] + "\n",
 		"O and I typed":     strings.NewReplacer("0", "O", "1", "I").Replace(s),
 		"UTF-16":            string(utf16le(printed + "\r\n")),
+		// Found in review: the text around a share must not hide it.
+		"label after":         s + ": Ann has it\n",
+		"numbered, no space":  "2)" + s + "\n",
+		"assignment":          "SHARE2=" + s + "\n",
+		"CSV":                 "2," + s + ",Ann\n",
+		"joined":              strings.Join(shares, ";"),
+		"JSON":                `[{"share":"` + s + `","holder":"Ann"}]`,
+		"HTML":                "<td>" + s + "</td>",
+		"spaces, then a name": "share 2 of 3: " + strings.ReplaceAll(s, "-", " ") + " (Ann)\n",
+		"wrapped in a group":  "Shares\n  share 2 of 3:  " + s[:mid+3] + "\n" + s[mid+3:] + "\nend\n",
 	} {
 		t.Run(name, func(t *testing.T) { wantRefused(t, includeFile(t, w, []byte(body)), "recovery share") })
 	}
@@ -135,6 +159,8 @@ func TestF117RecoveryShareAsInclude(t *testing.T) {
 func TestF117OrdinaryIncludesStillWork(t *testing.T) {
 	w := newWorld(t, 120)
 	words := w.root.ToWords()
+	backwards := slices.Clone(words)
+	slices.Reverse(backwards)
 	shares, err := w.root.Split(3, 2)
 	must(t, err)
 	broken := []byte(shares[0])
@@ -148,7 +174,8 @@ func TestF117OrdinaryIncludesStillWork(t *testing.T) {
 	for name, body := range map[string][]byte{
 		"empty":                   nil,
 		"23 words":                []byte(strings.Join(words[:23], " ")),
-		"25 words":                []byte(strings.Join(words, " ") + " zoo"),
+		"25 words, not a key":     []byte(strings.Join(backwards, " ") + " zoo"),
+		"a word list":             []byte(strings.Join(slices.Repeat(backwards, 20), "\n")),
 		"24 words, one not BIP39": []byte(strings.Join(words[:23], " ") + " rippled"),
 		"a config":                cfg,
 		"magic later in a file":   []byte("# XBKK is the key file magic\n"),
@@ -161,7 +188,55 @@ func TestF117OrdinaryIncludesStillWork(t *testing.T) {
 			if r := includeFile(t, w, body); r.code != exitOK {
 				t.Errorf("exit %d, want 0", r.code)
 			}
+			// The bundle holds the file's own bytes.
+			p := filepath.Join(t.TempDir(), "notes.txt")
+			must(t, os.WriteFile(p, body, 0o600))
+			plan, err := backup.Build(backup.Options{ConfigPath: w.cfgPath, Includes: []string{p}, Key: w.key, Seq: 1})
+			must(t, err)
+			kb := w.key.Key.BundleKey(plan.BackupID)
+			packed, err := crypto.OpenBundle(kb, plan.BackupID, plan.Bundle)
+			must(t, err)
+			raw, err := container.Unpack(packed)
+			must(t, err)
+			entries, err := container.Decode(raw)
+			must(t, err)
+			i := slices.IndexFunc(entries, func(e container.Entry) bool { return e.Path == p })
+			if i < 0 || !bytes.Equal(entries[i].Data, body) {
+				t.Error("the bundle does not hold the file's own bytes")
+			}
 		})
+	}
+}
+
+// Found in review: a share's checksum has 16 bits, so trying every run of 61
+// characters refuses large ordinary files by chance. These have a million
+// such runs. Only text laid out like a share may be tried.
+func TestF117LargeFilesAreNotRefusedByChance(t *testing.T) {
+	r := rand.New(rand.NewSource(117))
+	const n = 200_000
+	for name, line := range map[string]func() string{
+		"trace log": func() string {
+			return fmt.Sprintf("%013d %016x%016x %016x\n", 1_700_000_000_000+r.Int63n(1e9), r.Uint64(), r.Uint64(), r.Uint64())
+		},
+		"61 digits": func() string { return fmt.Sprintf("2026%057d\n", r.Uint64()) },
+		"61 hex": func() string {
+			return fmt.Sprintf("1%015x%015x%015x%015x\n", r.Int63(), r.Int63(), r.Int63(), r.Int63())[:61] + "\n"
+		},
+		"sha256 lists": func() string {
+			return fmt.Sprintf("%016x%016x%016x%016x  f\n", r.Uint64(), r.Uint64(), r.Uint64(), r.Uint64())
+		},
+	} {
+		var b strings.Builder
+		for i := 0; i < n; i++ {
+			b.WriteString(line())
+		}
+		start := time.Now()
+		if own := crypto.OwnSecret([]byte(b.String())); own != "" {
+			t.Errorf("%s: refused as %s", name, own)
+		}
+		if d := time.Since(start); d > 20*time.Second {
+			t.Errorf("%s: %d MB took %v", name, b.Len()>>20, d)
+		}
 	}
 }
 
