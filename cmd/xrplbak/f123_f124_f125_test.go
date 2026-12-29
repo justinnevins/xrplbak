@@ -15,6 +15,7 @@ import (
 	"github.com/justinnevins/xrplbak/internal/chunk"
 	"github.com/justinnevins/xrplbak/internal/discover"
 	"github.com/justinnevins/xrplbak/internal/pubattest"
+	"github.com/justinnevins/xrplbak/internal/testsupport/fake"
 	"github.com/justinnevins/xrplbak/internal/xrpl"
 )
 
@@ -85,6 +86,13 @@ func TestF123DumpOrderDoesNotChangeTheAttestation(t *testing.T) {
 	}
 }
 
+// ownSlice hands out its own record slice, as a client may.
+type ownSlice struct{ *fake.Ledger }
+
+func (o ownSlice) AccountTx(string) ([]xrpl.TxRecord, xrpl.Range, error) {
+	return o.Txs, xrpl.Range{Min: 1000, Max: 9999}, nil
+}
+
 // F-123, inside discovery: a replayed copy of the selected backup's own
 // manifest part, listed first, moved the backup to the copy's ledger and
 // hid that a manifest landed after it. The finding's repro does not go
@@ -94,7 +102,7 @@ func TestF123ReplayListedFirstHidesNothing(t *testing.T) {
 	w.postAt(w.keyAt(1), 1, false) // epoch 1, not readable with the epoch 0 key
 	keys := discover.FileKeys{E: 0, Key: w.key.Key}
 	run := func() (uint32, int, int) {
-		res, err := discover.Run(w.ledger, keys, w.writer.Address(), 0)
+		res, err := discover.Run(ownSlice{w.ledger}, keys, w.writer.Address(), 0)
 		must(t, err)
 		return res.Latest.Ledger, res.RejectedAfter, len(res.Warnings)
 	}
@@ -242,6 +250,10 @@ func TestF125AnchorOnTheIncompleteOneStillRefuses(t *testing.T) {
 		r := w.run("", cmd, "--dump", w.dumpFile("a"), "--words-file", w.words, "--account", w.writer.Address())
 		if r.code != exitIncomplete {
 			t.Errorf("%s: exit %d, want %d", cmd, r.code, exitIncomplete)
+		}
+		// The refusal says why. "Was started" would be wrong here.
+		if l := newerWarning(r.out); l != "" {
+			t.Errorf("%s: also prints %q", cmd, l)
 		}
 	}
 }

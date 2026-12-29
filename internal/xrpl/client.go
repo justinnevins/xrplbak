@@ -4,10 +4,12 @@
 package xrpl
 
 import (
+	"cmp"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 
 	"github.com/justinnevins/xrplbak/internal/xrpl/codec"
 )
@@ -27,6 +29,15 @@ type TxRecord struct {
 	Memos       []codec.Memo
 	// Raw is the transaction JSON as returned, kept for the dump file.
 	Raw json.RawMessage
+}
+
+// SortOldestFirst puts one account's records in the order the ledger applied
+// them: by ledger, then by account sequence. Records it cannot tell apart
+// keep their order.
+func SortOldestFirst(txs []TxRecord) {
+	slices.SortStableFunc(txs, func(a, b TxRecord) int {
+		return cmp.Or(cmp.Compare(a.LedgerIndex, b.LedgerIndex), cmp.Compare(a.Sequence, b.Sequence))
+	})
 }
 
 // Range is the ledger span a search actually covered.

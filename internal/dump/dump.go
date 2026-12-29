@@ -119,6 +119,9 @@ func (c *Client) Tx(hash string) (*xrpl.TxRecord, error) {
 	return nil, xrpl.ErrNotFound
 }
 
+// AccountTx returns the account's transactions oldest first, whatever order
+// the file lists them in: a merged or edited dump may not be in ledger
+// order, and attest-verify judges by that order (F-123).
 func (c *Client) AccountTx(account string) ([]xrpl.TxRecord, xrpl.Range, error) {
 	rng := xrpl.Range{Min: -1, Max: -1}
 	var out []xrpl.TxRecord
@@ -135,6 +138,7 @@ func (c *Client) AccountTx(account string) ([]xrpl.TxRecord, xrpl.Range, error) 
 		}
 		out = append(out, *r)
 	}
+	xrpl.SortOldestFirst(out)
 	return out, rng, nil
 }
 
