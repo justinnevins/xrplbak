@@ -1,14 +1,17 @@
 package rpc
 
 import (
+	"bufio"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 // F-126: Go's HTTP client follows redirects, and on a 307 or 308 it sends
@@ -112,5 +115,105 @@ func TestF126StatusErrorNamesTheServer(t *testing.T) {
 	_, _, err := New(srv.URL).AccountTx("rVictim")
 	if err == nil || !strings.Contains(err.Error(), "503") || !strings.Contains(err.Error(), u.Host) {
 		t.Errorf("err = %v, want the status 503 and the server %s", err, u.Host)
+	}
+}
+
+// rawServer answers every request with the given bytes, for answers that
+// net/http/httptest would not send.
+func rawServer(t *testing.T, answer string, hold bool) string {
+	t.Helper()
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	stop := make(chan struct{})
+	t.Cleanup(func() { close(stop); l.Close() })
+	go func() {
+		for {
+			c, err := l.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer c.Close()
+				if _, err := http.ReadRequest(bufio.NewReader(c)); err != nil {
+					return
+				}
+				io.WriteString(c, answer)
+				if hold {
+					<-stop
+				}
+			}()
+		}
+	}()
+	return l.Addr().String()
+}
+
+// Found in review: Go reads the Location header before it asks whether to
+// follow it, and quotes a malformed one, and the whole --rpc URL, in its
+// own error. The body was also read before the status, so a cut-off or
+// endless one hid the redirect. Each of these is still the one clear error.
+func TestF126MalformedRedirects(t *testing.T) {
+	const long = 1 << 20
+	for _, c := range []struct {
+		name, head, body string
+		hold             bool
+		want             string
+	}{
+		{"bad escape", "Location: https://e.example/%zz?key=LOCKEY\r\nContent-Length: 0\r\n", "", false, "redirect"},
+		{"bad port", "Location: https://u:LOCKEY@evil.example:bad/\r\nContent-Length: 0\r\n", "", false, "redirect"},
+		{"cut-off body", "Location: https://evil.example/\r\nContent-Length: 100\r\n", "short", false, "evil.example"},
+		{"endless body", "Location: https://evil.example/\r\nContent-Length: 100\r\n", "", true, "evil.example"},
+		{"huge host", "Location: https://" + strings.Repeat("h", long/2) + "/\r\nContent-Length: 0\r\n", "", false, "redirect"},
+		{"no host", "Location: mailto:x\r\nContent-Length: 0\r\n", "", false, "redirect"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			addr := rawServer(t, "HTTP/1.1 307 Temporary Redirect\r\n"+c.head+"\r\n"+c.body, c.hold)
+			start := time.Now()
+			_, _, err := New("http://user:PASSWORD@" + addr + "/v1/APIKEY").AccountTx("rVictim")
+			if err == nil {
+				t.Fatal("a redirect was accepted as an answer")
+			}
+			msg := err.Error()
+			for _, want := range []string{"307", addr, c.want} {
+				if !strings.Contains(msg, want) {
+					t.Errorf("error does not say %q: %.300s", want, msg)
+				}
+			}
+			for _, bad := range []string{"PASSWORD", "APIKEY", "LOCKEY", `"mailto://"`} {
+				if strings.Contains(msg, bad) {
+					t.Errorf("error carries %q: %.300s", bad, msg)
+				}
+			}
+			if len(msg) > 1000 {
+				t.Errorf("the server's answer makes a %d byte error", len(msg))
+			}
+			if d := time.Since(start); d > 10*time.Second {
+				t.Errorf("took %v: it waited for a body it does not need", d)
+			}
+		})
+	}
+}
+
+// A server that does not answer is named by host, without the rest of the
+// --rpc URL.
+func TestF126TransportErrorKeepsTheURLOut(t *testing.T) {
+	addr := rawServer(t, "not http\r\n\r\n", false)
+	_, _, err := New("http://user:PASSWORD@" + addr + "/v1/APIKEY").AccountTx("rVictim")
+	if err == nil || !strings.Contains(err.Error(), addr) || strings.Contains(err.Error(), "APIKEY") || strings.Contains(err.Error(), "PASSWORD") {
+		t.Errorf("err = %v, want one that names only the server %s", err, addr)
+	}
+}
+
+// The error says where the redirect points, so an operator whose server
+// moved to https can name it. A redirect to the same server says so.
+func TestF126ErrorNamesTheTarget(t *testing.T) {
+	addr := rawServer(t, "HTTP/1.1 308 Permanent Redirect\r\nLocation: https://moved.example:51234/x\r\nContent-Length: 0\r\n\r\n", false)
+	if _, _, err := New("http://" + addr).AccountTx("rVictim"); err == nil || !strings.Contains(err.Error(), `"https://moved.example:51234"`) {
+		t.Errorf("err = %v, want the target host", err)
+	}
+	addr = rawServer(t, "HTTP/1.1 308 Permanent Redirect\r\nLocation: /elsewhere\r\nContent-Length: 0\r\n\r\n", false)
+	if _, _, err := New("http://" + addr).AccountTx("rVictim"); err == nil || !strings.Contains(err.Error(), "another address on the same server") {
+		t.Errorf("err = %v, want it to say the target is the same server", err)
 	}
 }
