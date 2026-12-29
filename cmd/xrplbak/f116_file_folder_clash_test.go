@@ -151,6 +151,14 @@ func TestF116DryRunAndPlanWarn(t *testing.T) {
 			if strings.Contains(r.out, "Then re-run with --write") {
 				t.Error("the dry run still tells the operator to re-run with --write")
 			}
+			// verify says whether a restore will work, with or without the
+			// bundle, so it must not pass this in silence (found in review).
+			for _, bundle := range [][]string{nil, {"--bundle", w.bundle}} {
+				r := w.run("", append([]string{"verify", "--dump", w.dumpFile("v"), "--words-file", w.words, "--account", w.writer.Address()}, bundle...)...)
+				if r.code != exitOK || !warned(r) {
+					t.Errorf("verify %v: exit %d, warned %v", bundle, r.code, warned(r))
+				}
+			}
 			args := []string{"backup", "--config", cfgPath, "--key", w.keyFile, "--out", filepath.Join(w.dir, "o"), "--include", a, "--include", b}
 			if r := w.run("", args...); r.code != exitOK || !warned(r) {
 				t.Errorf("backup plan: exit %d, warned %v", r.code, warned(r))
