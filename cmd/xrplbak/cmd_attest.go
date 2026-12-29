@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"github.com/justinnevins/xrplbak/internal/pubattest"
+	"github.com/justinnevins/xrplbak/internal/xrpl"
 	"github.com/justinnevins/xrplbak/internal/xrpl/sign"
 )
 
@@ -41,6 +42,8 @@ func cmdAttestVerify(args []string) error {
 		return fail(exitNetwork, "account_tx for %s: %v", *account, err)
 	}
 
+	// Evaluate judges which key is current by this order (F-123).
+	xrpl.SortOldestFirst(txs)
 	f := pubattest.Evaluate(txs, *account)
 
 	hr("Public attestation")

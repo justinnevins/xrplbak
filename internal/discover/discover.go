@@ -196,14 +196,14 @@ type setKey struct {
 type manifestScan struct {
 	sets      map[setKey]*partSet
 	order     []setKey
-	oversized map[setKey]uint16
+	oversized []setKey // each once, in ledger order
 }
 
 // scanManifests groups manifest parts by (backup_id, nonce prefix, part
 // count). Every ciphertext seen for an index is kept, so a later junk memo
 // cannot shadow a real part.
 func scanManifests(txs []xrpl.TxRecord, account string) *manifestScan {
-	sc := &manifestScan{sets: map[setKey]*partSet{}, oversized: map[setKey]uint16{}}
+	sc := &manifestScan{sets: map[setKey]*partSet{}}
 	for _, t := range txs {
 		if t.Account != account || t.Result != "tesSUCCESS" {
 			continue
@@ -216,7 +216,9 @@ func scanManifests(txs []xrpl.TxRecord, account string) *manifestScan {
 			if p.Total > chunk.MaxManifestParts {
 				// Never opened: say so, rather than let an older backup
 				// pass as the newest.
-				sc.oversized[setKey{p.BackupID, p.Nonce, p.Total}] = p.Total
+				if k := (setKey{p.BackupID, p.Nonce, p.Total}); !slices.Contains(sc.oversized, k) {
+					sc.oversized = append(sc.oversized, k)
+				}
 				continue
 			}
 			k := setKey{p.BackupID, p.Nonce, p.Total}
@@ -293,9 +295,9 @@ func searchUpward(res *Result, keys Keys, sc *manifestScan, pending []setKey, ep
 // ledger each unopened one landed in.
 func countRejected(res *Result, sc *manifestScan, pending []setKey) []uint32 {
 	var rejectedLedgers []uint32
-	for k, total := range sc.oversized {
+	for _, k := range sc.oversized {
 		res.Rejected++
-		res.Warnings = append(res.Warnings, fmt.Sprintf("manifest %s has %d parts, above the limit of %d, and was not opened; it may be a newer backup made by a tool without this limit, or junk from someone holding the writer key", hex.EncodeToString(k.id[:8]), total, chunk.MaxManifestParts))
+		res.Warnings = append(res.Warnings, fmt.Sprintf("manifest %s has %d parts, above the limit of %d, and was not opened; it may be a newer backup made by a tool without this limit, or junk from someone holding the writer key", hex.EncodeToString(k.id[:8]), k.total, chunk.MaxManifestParts))
 	}
 	for _, k := range pending {
 		res.Rejected++
@@ -441,14 +443,12 @@ func landedAfter(l uint32, c *Candidate) bool {
 // after the selected backup is a newer backup that was cut off, or that
 // this history does not hold in full: the older backup is still used, with
 // a warning that says so (F-125). It cannot be opened, so its seq is
-// unknown and only where it landed tells. Parts that a complete manifest of
-// the same backup replaced, on a resumed run, are not a newer backup.
+// unknown and only where it landed tells. Parts left by a run that was then
+// resumed are not a newer backup: that backup's manifest is there and opened.
 func incompleteWarnings(res *Result, sc *manifestScan) {
-	whole := map[[16]byte]bool{}
-	for k, ps := range sc.sets {
-		if ps.complete() {
-			whole[k.id] = true
-		}
+	finished := map[[16]byte]bool{}
+	for _, c := range res.Candidates {
+		finished[c.BackupID] = true
 	}
 	for _, k := range sc.order {
 		ps := sc.sets[k]
@@ -457,8 +457,8 @@ func incompleteWarnings(res *Result, sc *manifestScan) {
 		}
 		id := hex.EncodeToString(k.id[:8])
 		// With AnchorMissing the caller refuses and says why.
-		if c := res.Latest; c != nil && res.AnchorMissing == "" && !whole[k.id] && landedAfter(ps.lastLedger(), c) {
-			res.Warnings = append(res.Warnings, fmt.Sprintf("a newer backup was started but is incomplete: only %d of %d manifest parts of backup %s are in the searched range %d to %d, so it cannot be opened. An interrupted backup run leaves this, and so does a server without full history. The newest complete one is %s (epoch %d seq %d); it may not be the newest", len(ps.parts), ps.total, id, res.Range.Min, res.Range.Max, c.Manifest.BackupID[:16], c.Manifest.Epoch, c.Manifest.Seq))
+		if c := res.Latest; c != nil && res.AnchorMissing == "" && !finished[k.id] && landedAfter(ps.lastLedger(), c) {
+			res.Warnings = append(res.Warnings, fmt.Sprintf("a newer backup was started but is incomplete: only %d of %d manifest parts of backup %s are in the searched range %d to %d, so it cannot be opened. An interrupted backup run leaves this (the same backup command again, with the same --out folder, finishes it). So does a server without full history, or junk from someone holding the writer key. The newest complete one is %s (epoch %d seq %d); it may not be the newest", len(ps.parts), ps.total, id, res.Range.Min, res.Range.Max, c.Manifest.BackupID[:16], c.Manifest.Epoch, c.Manifest.Seq))
 			continue
 		}
 		res.Warnings = append(res.Warnings, fmt.Sprintf("manifest %s: only %d of %d parts in searched range", id, len(ps.parts), ps.total))
