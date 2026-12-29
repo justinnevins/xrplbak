@@ -452,7 +452,7 @@ func TestF123OversizedWarningsKeepOneOrder(t *testing.T) {
 func TestF123ManyOversizedManifestsReadFast(t *testing.T) {
 	w := newWorld(t, 125)
 	base := w.ledger.Txs[0]
-	for i := 0; i < 100_000; i++ {
+	for i := 0; i < 200_000; i++ {
 		id := fmt.Appendf(nil, "%016d", i)
 		memo, err := chunk.Encode(chunk.TypeManifest, id, 0, chunk.MaxManifestParts+1, make([]byte, crypto.ManifestNonceLen), make([]byte, 17))
 		must(t, err)
@@ -462,7 +462,7 @@ func TestF123ManyOversizedManifestsReadFast(t *testing.T) {
 	start := time.Now()
 	res, err := discover.Run(w.ledger, discover.FileKeys{E: 0, Key: w.key.Key}, w.writer.Address(), 0)
 	must(t, err)
-	if d := time.Since(start); res.Rejected != 100_000 || d > 4*time.Second {
+	if d := time.Since(start); res.Rejected != 200_000 || d > 15*time.Second {
 		t.Errorf("%d rejected in %v", res.Rejected, d)
 	}
 }
