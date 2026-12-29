@@ -310,6 +310,22 @@ func TestF117NoFileIsRefusedByChance(t *testing.T) {
 	}
 }
 
+// Found in a third review: in a long table whose only words are BIP39 words,
+// one of the many runs of 24 passes the 8-bit checksum.
+func TestF117InventoryIsNotRefused(t *testing.T) {
+	items := strings.Fields("apple banana bread butter cabbage carbon cherry coconut coffee copper corn cotton cream diamond diesel egg fruit garlic ginger glass grape honey lemon mango olive onion orange paper")
+	r := rand.New(rand.NewSource(117))
+	for i := range 100 {
+		var b strings.Builder
+		for n := range 1500 {
+			fmt.Fprintf(&b, "%d,%s,%d\n", n, items[r.Intn(len(items))], r.Intn(500))
+		}
+		if own := crypto.OwnSecret([]byte(b.String())); own != "" {
+			t.Fatalf("inventory %d refused as %s", i, own)
+		}
+	}
+}
+
 // Every split init allows is recognized, not only the one above.
 func TestF117EveryShareSizeIsRecognized(t *testing.T) {
 	w := newWorld(t, 121)
