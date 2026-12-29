@@ -205,7 +205,7 @@ func TestF117OrdinaryIncludesStillWork(t *testing.T) {
 		// Found in a second review: status words are BIP39 words too.
 		"a status per hour":     []byte(hours("normal")),
 		"changing statuses":     []byte(hours("normal", "ready", "error", "online", "idle", "pass")),
-		"a dictionary page":     []byte("Page 3\n" + strings.Join(sorted, "\n") + "\n"),
+		"a dictionary page":     []byte("3.\n" + strings.Join(sorted, "\n") + "\n"),
 		"a config":              cfg,
 		"magic later in a file": []byte("# XBKK is the key file magic\n"),
 		"a bundle":              w.plan.Bundle,
