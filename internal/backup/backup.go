@@ -420,6 +420,11 @@ type Submitter struct {
 	anchorSent []byte
 	// confirmed is set once every entry in Dump is the ledger's own answer.
 	confirmed bool
+	// stale and staleDID are what a resumed dump held that this run cannot
+	// use, such as another ledger's transactions. They may be the only copy
+	// of a complete backup, so the file keeps them until the anchor lands.
+	stale    []dump.Tx
+	staleDID *dump.DID
 
 	Client xrpl.Client
 	Writer *sign.Key
@@ -555,8 +560,7 @@ func (s *Submitter) Submit(p *Plan) error {
 	if err != nil {
 		return fmt.Errorf("anchor: %w", err)
 	}
-	s.Dump.DID = &dump.DID{LedgerIndex: ledger, Data: strings.ToUpper(hex.EncodeToString(data))}
-	return s.saveDump()
+	return s.recordAnchor(ledger, data)
 }
 
 // manifestPartsByNonce holds the manifest parts already on the ledger,
@@ -576,7 +580,7 @@ type manifestPartsByNonce = map[[crypto.ManifestNonceLen]byte]map[uint16]landed
 func (s *Submitter) resumeState(p *Plan) (map[string]dump.Tx, *discover.Candidate, error) {
 	recorded := map[string]dump.Tx{}
 	manifestParts := manifestPartsByNonce{}
-	var kept []dump.Tx
+	var kept, stale []dump.Tx
 	for _, t := range s.Dump.Txs {
 		held, err := s.onLedger(t.Hash)
 		if err != nil {
@@ -584,6 +588,7 @@ func (s *Submitter) resumeState(p *Plan) (map[string]dump.Tx, *discover.Candidat
 		}
 		if held == nil {
 			s.Log("recorded tx %s is not on this ledger; resending", t.Hash)
+			stale = append(stale, t)
 			continue
 		}
 		t = heldTx(t.Hash, held)
@@ -593,9 +598,9 @@ func (s *Submitter) resumeState(p *Plan) (map[string]dump.Tx, *discover.Candidat
 		}
 		kept = append(kept, t)
 	}
-	s.Dump.Txs = kept
+	s.Dump.Txs, s.stale = kept, stale
 	// Every run ends by sending the anchor, which sets this again.
-	s.Dump.DID = nil
+	s.Dump.DID, s.staleDID = nil, s.Dump.DID
 
 	reuse, err := s.reusableManifest(p, recorded, manifestParts)
 	if err != nil {
@@ -678,6 +683,8 @@ func (s *Submitter) dropManifestParts(p *Plan) {
 	for _, t := range s.Dump.Txs {
 		if len(partsIn(p, t)) == 0 {
 			kept = append(kept, t)
+		} else {
+			s.stale = append(s.stale, t)
 		}
 	}
 	s.Dump.Txs = kept
@@ -808,11 +815,36 @@ func (s *Submitter) DeleteAnchor() error {
 	return s.saveDump()
 }
 
+// recordAnchor saves the finished dump: this run's transactions and the
+// anchor, and nothing a resumed file held besides.
+func (s *Submitter) recordAnchor(ledger uint32, data []byte) error {
+	s.Dump.DID = &dump.DID{LedgerIndex: ledger, Data: strings.ToUpper(hex.EncodeToString(data))}
+	s.stale, s.staleDID = nil, nil
+	return s.saveDump()
+}
+
+// saveDump writes the dump file. Until the anchor lands it also carries the
+// stale entries. An entry whose hash this run has recorded itself is left
+// out: a dump with one hash twice is refused when it is read.
 func (s *Submitter) saveDump() error {
 	if s.DumpOut == "" {
 		return nil
 	}
-	return s.Dump.Save(s.DumpOut)
+	d := *s.Dump
+	if d.DID == nil {
+		d.DID = s.staleDID
+	}
+	have := map[string]bool{}
+	for _, t := range d.Txs {
+		have[strings.ToUpper(t.Hash)] = true
+	}
+	d.Txs = append([]dump.Tx(nil), d.Txs...)
+	for _, t := range s.stale {
+		if !have[strings.ToUpper(t.Hash)] {
+			d.Txs = append(d.Txs, t)
+		}
+	}
+	return d.Save(s.DumpOut)
 }
 
 // feeRate reads the network fee per transaction: the open-ledger fee, never

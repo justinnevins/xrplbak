@@ -184,38 +184,43 @@ func TestF128BatchedResumeRefusesAManifestWithoutItsChunk(t *testing.T) {
 }
 
 // A complete run on one ledger, then a run on another with the same --out
-// that dies after one transaction. The dump must not pass as complete on
-// the strength of transactions the second ledger never saw.
-func TestF128ResumeDropsWhatThisLedgerDoesNotHold(t *testing.T) {
-	noSleep(t)
-	w := newWorld(t, 74)
-	out := t.TempDir()
-	_, err := submitSeq1(t, w, emptyLedger(w), "off", out)
-	must(t, err)
-	other := emptyLedger(w)
-	other.Seq += 5000
-	other.Accounts[w.writer.Address()].Sequence += 900
-	if _, err := submitSeq1(t, w, &diesAfter{other, 1}, "off", out); err == nil {
-		t.Fatal("setup: the second run must fail")
-	}
-	d, err := dump.Load(onlyFile(t, out, ".dump.json"))
-	must(t, err)
-	if d.DID != nil {
-		t.Error("the dump keeps an anchor this ledger does not have")
-	}
-	if len(d.Txs) != len(other.Txs) {
-		t.Errorf("the dump holds %d transactions; this ledger holds %d", len(d.Txs), len(other.Txs))
-	}
-	if r := verifyWrittenDump(t, w, out); r.code == exitOK {
-		t.Errorf("the dump of a run that sent one transaction verifies as complete:\n%s", r.out)
-	}
-	// And finishing there gives a dump that verifies.
-	if log, err := submitSeq1(t, w, other, "off", out); err != nil {
-		t.Fatalf("resume: %v\n%s", err, log)
-	}
-	if r := verifyWrittenDump(t, w, out); r.code != exitOK {
-		t.Errorf("the finished run's dump fails verify: exit %d\n%s", r.code, r.out)
-	}
+// (or on the same network after a reset) that dies after one transaction.
+// The first dump may be the only copy left, so a run that did not finish
+// must not cost it. The finished run's dump holds this ledger's
+// transactions and nothing else.
+func TestF128ForeignEntriesStayUntilTheRunFinishes(t *testing.T) {
+	eachBatchMode(t, func(t *testing.T, batch string) {
+		noSleep(t)
+		w := newWorld(t, 74)
+		out := t.TempDir()
+		_, err := submitSeq1(t, w, emptyLedger(w), "off", out)
+		must(t, err)
+		other := emptyLedger(w)
+		other.Seq += 5000
+		other.Accounts[w.writer.Address()].Sequence += 900
+		for i := 1; i <= 2; i++ {
+			if _, err := submitSeq1(t, w, &diesAfter{other, 1}, "off", out); err == nil {
+				t.Fatal("setup: the run must fail")
+			}
+			if r := verifyWrittenDump(t, w, out); r.code != exitOK {
+				t.Fatalf("failed run %d cost the operator a good dump: verify exit %d\n%s", i, r.code, r.out)
+			}
+		}
+		other.Batch = batch == "on"
+		if log, err := submitSeq1(t, w, other, batch, out); err != nil {
+			t.Fatalf("resume: %v\n%s", err, log)
+		}
+		if r := verifyWrittenDump(t, w, out); r.code != exitOK {
+			t.Errorf("the finished run's dump fails verify: exit %d\n%s", r.code, r.out)
+		}
+		d, err := dump.Load(onlyFile(t, out, ".dump.json"))
+		must(t, err)
+		for _, e := range d.Txs {
+			if _, err := other.Tx(e.Hash); err != nil {
+				t.Errorf("the finished dump holds tx %s, which this ledger does not", e.Hash)
+			}
+		}
+	})
 }
 
 // bareRaw answers tx lookups correctly, except that the raw JSON, which is
