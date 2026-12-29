@@ -50,6 +50,11 @@ var terminalColor = regexp.MustCompile("\x1b\\[[0-9;]*m")
 // are BIP39 words too.
 const minDistinct = 20
 
+// maxWordRun is the longest run searched for a key. Each start in a run has
+// one chance in 256 to pass the checksum, so a long table of such words
+// would be refused by chance.
+const maxWordRun = 4 * WordCount
+
 // hasWords looks for the recovery words among the runs of BIP39 words in
 // text. Anything that is not a letter separates words, and so do one and
 // two letters, as in <li> or "w1", and the word skip, for "Word 1:" labels.
@@ -68,7 +73,7 @@ func hasWords(text, skip string) bool {
 		if len(run) == WordCount {
 			return isKey(run)
 		}
-		for i := 0; i+WordCount <= len(run); i++ {
+		for i := 0; len(run) <= maxWordRun && i+WordCount <= len(run); i++ {
 			if w := run[i : i+WordCount]; isKey(w) {
 				if _, err := FromWords(w); err == nil {
 					return true
