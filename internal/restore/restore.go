@@ -430,6 +430,39 @@ func (p *Plan) PlacementNotes() []string {
 	return notes
 }
 
+// placements returns where --write puts each file, relative to the target
+// and in p.Files order. It refuses when two files cannot both be placed:
+// they need the same name, or one needs as a folder the name the other
+// needs as a file (F-116). Names are compared exactly; on a file system
+// that ignores case, placed.clash and the write itself catch the rest.
+func (p *Plan) placements() ([]string, error) {
+	rels := make([]string, len(p.Files))
+	owner := map[string]string{}
+	for i, f := range p.Files {
+		rel, _ := p.targetRel(f.Path)
+		if first, dup := owner[rel]; dup {
+			return nil, fmt.Errorf("%s and %s would land on the same name %s", first, f.Path, rel)
+		}
+		owner[rel], rels[i] = f.Path, rel
+	}
+	for i, rel := range rels {
+		for d := path.Dir(rel); d != "." && d != "/"; d = path.Dir(d) {
+			if other, clash := owner[d]; clash {
+				return nil, fmt.Errorf("%s would land on the name %s, which %s needs as a folder", other, d, p.Files[i].Path)
+			}
+		}
+	}
+	return rels, nil
+}
+
+// PlacementClash returns why --write would refuse to place this plan's
+// files in any target, or nil. The dry run and the backup plan print it,
+// so the operator learns of it before a recovery depends on --write.
+func (p *Plan) PlacementClash() error {
+	_, err := p.placements()
+	return err
+}
+
 // checkDirs refuses when a folder between abs and dst exists as anything
 // but a real folder: a link there would carry the write outside abs.
 func checkDirs(abs, dst string) error {
@@ -467,18 +500,18 @@ func (p *Plan) WriteTarget(targetDir string, force bool) ([]string, error) {
 	if strings.HasPrefix(abs, "/var/lib") {
 		return nil, fmt.Errorf("refusing to write under /var/lib (%s); config belongs in /etc", abs)
 	}
-	var written []string
-	seen := map[string]string{}
-	dsts := make([]string, len(p.Files))
-	for i, f := range p.Files {
+	for _, f := range p.Files {
 		if err := checkPath(f.Path); err != nil {
 			return nil, err
 		}
-		rel, _ := p.targetRel(f.Path)
-		if first, dup := seen[rel]; dup {
-			return nil, fmt.Errorf("%s and %s would land on the same name %s in %s; restore them by hand from the dry-run directory", first, f.Path, rel, abs)
-		}
-		seen[rel] = f.Path
+	}
+	rels, err := p.placements()
+	if err != nil {
+		return nil, fmt.Errorf("%w in %s; restore them by hand from the dry-run directory", err, abs)
+	}
+	var written []string
+	dsts := make([]string, len(p.Files))
+	for i, rel := range rels {
 		if err := hostKeeps(rel); err != nil {
 			return nil, err
 		}
