@@ -204,6 +204,7 @@ type manifestScan struct {
 // cannot shadow a real part.
 func scanManifests(txs []xrpl.TxRecord, account string) *manifestScan {
 	sc := &manifestScan{sets: map[setKey]*partSet{}}
+	seen := map[setKey]bool{}
 	for _, t := range txs {
 		if t.Account != account || t.Result != "tesSUCCESS" {
 			continue
@@ -216,7 +217,8 @@ func scanManifests(txs []xrpl.TxRecord, account string) *manifestScan {
 			if p.Total > chunk.MaxManifestParts {
 				// Never opened: say so, rather than let an older backup
 				// pass as the newest.
-				if k := (setKey{p.BackupID, p.Nonce, p.Total}); !slices.Contains(sc.oversized, k) {
+				if k := (setKey{p.BackupID, p.Nonce, p.Total}); !seen[k] {
+					seen[k] = true
 					sc.oversized = append(sc.oversized, k)
 				}
 				continue
@@ -444,11 +446,19 @@ func landedAfter(l uint32, c *Candidate) bool {
 // this history does not hold in full: the older backup is still used, with
 // a warning that says so (F-125). It cannot be opened, so its seq is
 // unknown and only where it landed tells. Parts left by a run that was then
-// resumed are not a newer backup: that backup's manifest is there and opened.
+// resumed are not a newer backup: that backup's manifest is there in full.
 func incompleteWarnings(res *Result, sc *manifestScan) {
 	finished := map[[16]byte]bool{}
 	for _, c := range res.Candidates {
 		finished[c.BackupID] = true
+	}
+	// So does one that is whole and does not open, when it landed late enough
+	// for rejectedWarnings to report it. One that landed earlier is not
+	// reported there, so it must not take this warning away.
+	for k, ps := range sc.sets {
+		if res.Latest != nil && ps.complete() && landedAfter(ps.lastLedger(), res.Latest) {
+			finished[k.id] = true
+		}
 	}
 	for _, k := range sc.order {
 		ps := sc.sets[k]
