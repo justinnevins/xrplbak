@@ -2,83 +2,107 @@ package crypto
 
 import (
 	"bytes"
+	"regexp"
 	"strings"
-
-	"github.com/justinnevins/xrplbak/internal/crypto/shamir"
 )
 
 // OwnSecret names the xrplbak secret that a file holds, or returns "" when
 // it holds none. backup uses it to keep them out of the bundle (F-117).
 //
-// It recognizes a key file, plain or wrapped, by its first bytes; a file
-// that is the 24 recovery words and nothing else but list numbers and
-// punctuation; and a recovery share anywhere in the text, because a share
-// has a checksum. Words inside a longer text are not recognized: ordinary
-// prose is full of BIP39 words.
+// It must not refuse an ordinary file, however large, so it looks only for
+// forms that do not turn up by chance: the first bytes of a key file, the
+// 24 recovery words in a row, and a recovery share in the groups init
+// prints. Other encodings of the same secrets are not recognized.
 func OwnSecret(raw []byte) string {
 	if bytes.HasPrefix(raw, keyMagic) || bytes.HasPrefix(raw, wrappedMagic) {
 		return "an xrplbak key file"
 	}
 	text := string(raw)
-	if isWordList(text) {
+	if hasWords(text) {
 		return "the 24 recovery words"
 	}
-	if hasShare(text) {
+	// A second look joins the lines, for a share an editor wrapped.
+	if bareShare.MatchString(text) && isShare(text) || findShare(shareForm, text) ||
+		findShare(shareJoined, strings.NewReplacer("\r", "", "\n", "").Replace(text)) {
 		return "a recovery share"
 	}
 	return ""
 }
 
-// isWordList reports whether the letters in text spell exactly 24 BIP39
-// words. The BIP39 checksum is not asked for: a list with one word copied
-// wrong still gives most of the key away.
-func isWordList(text string) bool {
-	words := 0
-	for w := range strings.FieldsFuncSeq(text, func(r rune) bool { return !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z') }) {
-		if _, ok := wordIndex[strings.ToLower(w)]; !ok {
-			return false
-		}
-		if words++; words > WordCount {
-			return false
-		}
-	}
-	return words == WordCount
-}
+// maxWordRun bounds the longer runs of BIP39 words that hasWords tries. A
+// longer one is a word list, not somebody's copy of a key.
+const maxWordRun = 4 * WordCount
 
-// shareChars is the length of a share without its separators.
-var shareChars = crockford.EncodedLen(3 + KeyLen + shamir.ShareOverhead + 2)
-
-// hasShare looks for a share as one run of characters, as a line, after a
-// "share 2 of 3:" label, and as the whole text, for one broken over lines.
-func hasShare(text string) bool {
-	if isShare(text) {
-		return true
-	}
-	for line := range strings.Lines(text) {
-		if isShare(line) {
+// hasWords looks for the recovery words among the runs of BIP39 words in
+// text, taking digits and punctuation for list numbers and separators.
+// English prose does not hold 24 such words in a row: the list has no "a",
+// "the", "of" or "is". A run of exactly 24 is refused even when its
+// checksum is wrong, because a list with one word copied wrong still gives
+// most of the key away. In a longer run the checksum has to pick them out.
+func hasWords(text string) bool {
+	var run []string
+	found := func() bool {
+		if len(run) == WordCount {
 			return true
 		}
-		for field := range strings.FieldsSeq(line) {
-			if isShare(field) {
+		for i := 0; len(run) <= maxWordRun && i+WordCount <= len(run); i++ {
+			if _, err := FromWords(run[i : i+WordCount]); err == nil {
 				return true
 			}
 		}
+		return false
 	}
-	return false
+	for w := range strings.FieldsFuncSeq(text, func(r rune) bool { return !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z') }) {
+		if len(w) <= 8 { // the longest BIP39 word
+			if _, ok := wordIndex[strings.ToLower(w)]; ok {
+				if len(run) <= maxWordRun {
+					run = append(run, w)
+				}
+				continue
+			}
+		}
+		if found() {
+			return true
+		}
+		run = run[:0]
+	}
+	return found()
 }
 
+// shareForm is a share the way init prints it: eight groups of seven and
+// one of five, with hyphens or spaces between them. shareJoined is the same
+// where the next line may have been joined to its end. bareShare is a file
+// that is one share typed without separators. The checksum has only 16
+// bits, so trying every run of 61 characters would refuse a large log by
+// chance.
+var (
+	shareForm   = regexp.MustCompile(`\b(?:[0-9A-Za-z]{7}(?:\s*-\s*|\s+)){8}[0-9A-Za-z]{5}\b`)
+	shareJoined = regexp.MustCompile(`\b(?:[0-9A-Za-z]{7}(?:\s*-\s*|\s+)){8}[0-9A-Za-z]{5}`)
+	bareShare   = regexp.MustCompile(`^\s*[0-9A-Za-z]{61}\s*$`)
+)
+
+// findShare reports whether any match of form in text is a share.
+func findShare(form *regexp.Regexp, text string) bool {
+	for {
+		at := form.FindStringIndex(text)
+		if at == nil {
+			return false
+		}
+		if isShare(text[at[0]:at[1]]) {
+			return true
+		}
+		text = text[at[0]+1:]
+		// Do not start inside the word just tried.
+		text = strings.TrimLeft(text, "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz")
+	}
+}
+
+// isShare decodes s. A share is random, so one with no letter past F would
+// turn up once in 2^61: that is a table of numbers or short hashes.
 func isShare(s string) bool {
-	if len(s) < shareChars || len(s) > 4*shareChars { // room for any label and separators
+	if !strings.ContainsAny(NormalizeShare(s), "GHJKMNPQRSTVWXYZ") {
 		return false
 	}
-	if i := strings.LastIndexByte(s, ':'); i >= 0 {
-		s = s[i+1:]
-	}
-	s = strings.Join(strings.Fields(s), "")
-	s = strings.TrimFunc(s, func(r rune) bool { return !(r >= '0' && r <= '9' || r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z') })
-	if len(NormalizeShare(s)) != shareChars {
-		return false
-	}
-	threshold, _, _, err := decodeShare(s)
+	threshold, _, _, err := decodeShare(strings.Join(strings.Fields(s), ""))
 	return err == nil && threshold >= 2 && threshold <= MaxShares
 }

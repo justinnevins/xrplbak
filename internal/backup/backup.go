@@ -348,7 +348,11 @@ func refuseSecrets(path string, raw []byte) error {
 	}
 	// The tool's own secrets (F-117). In the bundle they would recover
 	// nothing: it opens only with the key they hold.
-	for _, b := range [][]byte{raw, bytes.ReplaceAll(raw, []byte{0}, nil)} {
+	views := [][]byte{raw}
+	if bytes.IndexByte(raw, 0) >= 0 {
+		views = append(views, bytes.ReplaceAll(raw, []byte{0}, nil))
+	}
+	for _, b := range views {
 		if own := crypto.OwnSecret(b); own != "" {
 			return fmt.Errorf("%s: refused. File holds %s. The bundle opens only with your recovery key, so a copy inside it cannot help you recover. Keep the words or shares on paper, away from this host", path, own)
 		}
