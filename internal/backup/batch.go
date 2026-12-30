@@ -303,17 +303,25 @@ func (s *Submitter) finishBatched(p *Plan, recs []xrpl.TxRecord, ledger uint32) 
 	if last.TxType != "DIDSet" && last.TxType != "" {
 		return fmt.Errorf("last inner transaction of the tail batch is %s, not the anchor", last.TxType)
 	}
-	data, err := s.Client.LedgerEntryDID(s.Writer.Address())
-	if err != nil {
-		return fmt.Errorf("anchor batch validated but the DID entry cannot be read: %w", err)
-	}
 	// The dump is the offline restore source, so it takes only the anchor
-	// this run sent. A different entry means another writer replaced it,
-	// or the answer is wrong; either way the run must not report success.
-	if s.anchorSent != nil && !bytes.Equal(data, s.anchorSent) {
+	// this run sent. A server that lags shows the entry from before the
+	// batch for a while, so it is asked again. A different entry after that
+	// means another writer replaced it, or the answer is wrong; either way
+	// the run must not report success.
+	for i := 0; ; i++ {
+		data, err := s.Client.LedgerEntryDID(s.Writer.Address())
+		if err == nil && (s.anchorSent == nil || bytes.Equal(data, s.anchorSent)) {
+			return s.recordAnchor(ledger, data)
+		}
+		if i < anchorReads {
+			s.Sleep(pollEvery)
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("anchor batch validated but the DID entry cannot be read: %w", err)
+		}
 		return errors.New("anchor batch validated but the DID entry on the ledger is not the anchor this run sent. Run \"xrplbak verify\" against a server you trust before you rely on this backup")
 	}
-	return s.recordAnchor(ledger, data)
 }
 
 // sendAnchor is the sequential anchor, used when a resumed run finds the

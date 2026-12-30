@@ -24,6 +24,9 @@ const (
 	// an inner transaction of a validated batch may count as missing: a
 	// public address can be several servers, and one of them may lag.
 	innerMisses = 5
+	// anchorReads is how often the DID entry is read again after the batch
+	// that set it.
+	anchorReads = 15
 	// signLedgers is how many ledgers a signed copy stays valid.
 	signLedgers = 20
 )
@@ -47,7 +50,8 @@ type delivery struct {
 
 	hashes []string // every copy handed to the server
 	seq    uint32   // the sequence they carry
-	last   uint32   // the newest LastLedgerSequence of a copy that may be waiting to validate, 0 when all were turned away
+	last   uint32   // the newest copy's LastLedgerSequence
+	taken  bool     // the server took a copy, or may be holding one
 }
 
 // unknown is the error for a copy that may or may not have landed.
@@ -82,7 +86,7 @@ func (s *Submitter) deliver(t *delivery) (*xrpl.TxRecord, error) {
 			if rec, err := s.settle(t, true); rec != nil || err != nil {
 				return rec, err
 			}
-			t.hashes, t.last = nil, 0 // another program used the sequence
+			t.hashes, t.last, t.taken = nil, 0, false // another program used the sequence
 		}
 		if len(t.hashes) == 0 {
 			t.seq = acct.Sequence
@@ -103,15 +107,16 @@ func (s *Submitter) deliver(t *delivery) (*xrpl.TxRecord, error) {
 		if !slices.Contains(t.hashes, hash) {
 			t.hashes = append(t.hashes, hash)
 		}
+		t.last = max(t.last, last)
 		code, err := s.Client.Submit(blob)
 		if err != nil {
 			return nil, t.unknown(err)
 		}
 		switch code {
 		case "tesSUCCESS", "terQUEUED", "tefALREADY": // the last: the server has this very copy
-			t.last = max(t.last, last)
+			t.taken = true
 		case "terPRE_SEQ": // the server may hold it and apply it later
-			t.last = max(t.last, last)
+			t.taken = true
 			s.Sleep(4 * time.Second)
 			continue
 		case "tefPAST_SEQ": // used, by another program or by a copy that a gateway repeated
@@ -181,11 +186,8 @@ func (s *Submitter) lastLook(t *delivery) (*xrpl.TxRecord, error) {
 	if err != nil {
 		return nil, t.unknown(err)
 	}
-	// Turned away every time, and the sequence is still unused.
-	if used := acct.Sequence > t.seq; used || t.last > 0 {
-		if rec, err := s.settle(t, used); rec != nil || err != nil {
-			return rec, err
-		}
+	if rec, err := s.settle(t, acct.Sequence > t.seq); rec != nil || err != nil {
+		return rec, err
 	}
 	return nil, fmt.Errorf("%s did not validate after %d attempts", t.what, attempts)
 }
@@ -195,12 +197,15 @@ func (s *Submitter) lastLook(t *delivery) (*xrpl.TxRecord, error) {
 // account's history shows another transaction with their sequence, or shows
 // none and reaches past their last ledger. used says that the account's
 // sequence has moved past theirs; then a history without a transaction for
-// it is not the whole history. Anything else is an unknown outcome.
+// it is not the whole history. Copies that were all turned away, with no
+// trace of them in the last history read, count as gone even when no ledger
+// closes. Anything else is an unknown outcome.
 func (s *Submitter) settle(t *delivery, used bool) (*xrpl.TxRecord, error) {
 	why := errors.New("the server does not show which transaction used the account's sequence")
 	if !used {
 		why = errors.New("it may still validate")
 	}
+	read := false // the last history was read
 	for i := 0; i < polls; i++ {
 		s.Sleep(pollEvery)
 		rec, err := s.lookUp(t)
@@ -214,7 +219,7 @@ func (s *Submitter) settle(t *delivery, used bool) (*xrpl.TxRecord, error) {
 			continue
 		}
 		txs, rng, err := s.Client.AccountTx(s.Writer.Address())
-		if err != nil {
+		if read = err == nil; !read {
 			why = err
 			continue
 		}
@@ -231,6 +236,9 @@ func (s *Submitter) settle(t *delivery, used bool) (*xrpl.TxRecord, error) {
 		if !used && rng.Max > int64(t.last) {
 			return nil, nil
 		}
+	}
+	if !used && !t.taken && read {
+		return nil, nil
 	}
 	return nil, t.unknown(why)
 }
