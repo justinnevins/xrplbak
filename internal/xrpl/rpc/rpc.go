@@ -233,12 +233,12 @@ func (c *Client) AccountTx(account string) ([]xrpl.TxRecord, xrpl.Range, error) 
 		if err != nil {
 			return nil, rng, err
 		}
-		if rng.Min < 0 || lo < rng.Min {
-			rng.Min = lo
+		// Pages can come from servers with different histories. The range
+		// searched is the part that every page covers.
+		if page == 0 {
+			rng = xrpl.Range{Min: lo, Max: hi}
 		}
-		if hi > rng.Max {
-			rng.Max = hi
-		}
+		rng.Min, rng.Max = max(rng.Min, lo), min(rng.Max, hi)
 		var txs []struct {
 			Tx        json.RawMessage `json:"tx"`
 			TxJSON    json.RawMessage `json:"tx_json"`

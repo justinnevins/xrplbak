@@ -1,5 +1,15 @@
 # Changelog
 
+## v1.1.14 (2026-12-30)
+
+- Fix: when the server did not answer a transaction lookup, or a server that lags answered "not found", `backup --submit` could send the same transaction or batch again, up to three times, and pay for each. It then said that nothing had validated. Every copy now carries the same account sequence, so the ledger takes only one, and the account's history shows what became of it. When the server cannot tell, the run stops with exit 2 and says that the outcome is unknown and what to do. A failed lookup inside a validated batch is no longer reported as "nothing from this batch is on the ledger".
+- Fix: `restore --write` noticed only in the middle of its writes that one file needs the name another file needs as a folder. It exited 6 with a half-filled target. It now refuses before the first write. The restore dry run, `verify` and the backup plan print a WARNING for such a backup.
+- Fix: a backup run cut off between two manifest parts leaves a newer backup that cannot be opened. `verify` and `restore` used the newest complete backup and printed only a parts count. They still use it, with exit 0, and now print a WARNING that a newer backup was started and is incomplete, with both ids. When the DID anchor names the incomplete backup, exit 5 stays.
+- Fix: a manifest that does not open and landed in the same ledger as the selected backup was not counted as landed after it, so "may not be the newest" was not printed. `backup --tombstone` reads the same count and now refuses in that case too (exit 3, override `--tombstone-anyway`).
+- Fix: a dump file whose entries are not in ledger order could make `attest-verify` name a replaced attestation key as current, and could hide that a newer manifest landed. The order in the file no longer matters.
+- Fix: the RPC client followed HTTP redirects and sent the request to a host the operator did not name. A redirect is now an error (exit 2) that names both servers. If your server redirects `http://` to `https://`, pass the final URL with `--rpc`.
+- Fix: `backup --include` accepted the tool's own key file, the 24 recovery words and recovery shares. It now refuses them (exit 1). A bundle that holds its own key recovers nothing.
+
 ## v1.1.13 (2026-12-29)
 
 - Fix: a backup resumed from a damaged or foreign progress file could exit 0, pass its read-back, and write a dump file that `verify --dump` refuses, while naming it the offline restore source. The copy on the ledger was right; the dump was not. A resume now rebuilds the dump from the ledger's own records, drops what this ledger does not hold once the new backup is complete, and fetches a chunk the manifest names but the file lost. Every `backup --submit` now also checks that the dump file on disk restores with the bundle before it reports Done. If it does not, the run stops with exit 5.
