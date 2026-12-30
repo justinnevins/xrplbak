@@ -27,6 +27,8 @@ type flaky struct {
 	submit   func(n int, code string) string
 	lost     func(n int) error // the answer to submit n is lost
 	history  func(txs []xrpl.TxRecord) []xrpl.TxRecord
+	dids     int
+	did      func(n int, data []byte, err error) ([]byte, error)
 	still    bool // server_info shows no ledger closing
 }
 
@@ -79,6 +81,15 @@ func (f *flaky) AccountTx(a string) ([]xrpl.TxRecord, xrpl.Range, error) {
 		txs = f.history(txs)
 	}
 	return txs, rng, err
+}
+
+func (f *flaky) LedgerEntryDID(a string) ([]byte, error) {
+	f.dids++
+	data, err := f.Ledger.LedgerEntryDID(a)
+	if f.did != nil {
+		return f.did(f.dids, data, err)
+	}
+	return data, err
 }
 
 // otherWriter lets another program use the account's next sequence.
@@ -362,6 +373,52 @@ func TestF129AppliedButAnsweredAsARepeat(t *testing.T) {
 				t.Errorf("%s: err %v, sent %d, paid %d", code, err, f.submits, paid(f))
 			}
 		})
+	}
+}
+
+// Found in a second review: the same, with account answers that lag through
+// all three attempts. "Did not validate" was said about a copy that landed.
+func TestF129RepeatAndLagToTheEnd(t *testing.T) {
+	bothWays(t, func(t *testing.T, f *flaky, run func() error) {
+		f.submit = func(int, string) string { return "tefPAST_SEQ" }
+		f.account = func(n int, a *xrpl.AccountState) *xrpl.AccountState {
+			if n <= 4 {
+				a.Sequence = 1
+			}
+			return a
+		}
+		if err := run(); err != nil || paid(f) != 1 {
+			t.Errorf("err %v, sent %d, paid %d", err, f.submits, paid(f))
+		}
+	})
+}
+
+// Found in a second review: after a batch that landed, one old answer about
+// the DID entry ended the run with "not the anchor this run sent".
+func TestF129LaggingAnchorRead(t *testing.T) {
+	for name, old := range map[string]func([]byte) ([]byte, error){
+		"no entry yet":       func([]byte) ([]byte, error) { return nil, xrpl.ErrNotFound },
+		"the entry before":   func([]byte) ([]byte, error) { return []byte("an older anchor"), nil },
+		"the server is down": func([]byte) ([]byte, error) { return nil, errDown },
+	} {
+		_, err := batchWith(t, func(f *flaky) {
+			f.did = func(n int, data []byte, err error) ([]byte, error) {
+				if n <= 3 {
+					return old(data)
+				}
+				return data, err
+			}
+		})
+		if err != nil {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	// One that never shows this run's anchor still ends the run.
+	f, err := batchWith(t, func(f *flaky) {
+		f.did = func(int, []byte, error) ([]byte, error) { return []byte("another anchor"), nil }
+	})
+	if err == nil || !strings.Contains(err.Error(), "is not the anchor this run sent") || f.dids > 50 {
+		t.Errorf("err %v after %d reads", err, f.dids)
 	}
 }
 
