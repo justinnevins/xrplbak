@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"strings"
-	"time"
 
 	"github.com/justinnevins/xrplbak/internal/anchor"
 	"github.com/justinnevins/xrplbak/internal/discover"
@@ -304,17 +303,25 @@ func (s *Submitter) finishBatched(p *Plan, recs []xrpl.TxRecord, ledger uint32) 
 	if last.TxType != "DIDSet" && last.TxType != "" {
 		return fmt.Errorf("last inner transaction of the tail batch is %s, not the anchor", last.TxType)
 	}
-	data, err := s.Client.LedgerEntryDID(s.Writer.Address())
-	if err != nil {
-		return fmt.Errorf("anchor batch validated but the DID entry cannot be read: %w", err)
-	}
 	// The dump is the offline restore source, so it takes only the anchor
-	// this run sent. A different entry means another writer replaced it,
-	// or the answer is wrong; either way the run must not report success.
-	if s.anchorSent != nil && !bytes.Equal(data, s.anchorSent) {
+	// this run sent. A server that lags shows the entry from before the
+	// batch for a while, so it is asked again. A different entry after that
+	// means another writer replaced it, or the answer is wrong; either way
+	// the run must not report success.
+	for i := 0; ; i++ {
+		data, err := s.Client.LedgerEntryDID(s.Writer.Address())
+		if err == nil && (s.anchorSent == nil || bytes.Equal(data, s.anchorSent)) {
+			return s.recordAnchor(ledger, data)
+		}
+		if i < anchorReads {
+			s.Sleep(pollEvery)
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("anchor batch validated but the DID entry cannot be read: %w", err)
+		}
 		return errors.New("anchor batch validated but the DID entry on the ledger is not the anchor this run sent. Run \"xrplbak verify\" against a server you trust before you rely on this backup")
 	}
-	return s.recordAnchor(ledger, data)
 }
 
 // sendAnchor is the sequential anchor, used when a resumed run finds the
@@ -387,99 +394,55 @@ func splitBatches(n int) []int {
 // returns one validated record per inner transaction, in order, and the
 // ledger they share.
 func (s *Submitter) sendBatch(build func(outerSeq uint32) ([]batchItem, error)) ([]xrpl.TxRecord, uint32, error) {
-	s.defaults()
-	for attempt := 0; attempt < 3; attempt++ {
-		st, rate, err := s.feeRate()
-		if err != nil {
-			return nil, 0, err
-		}
-		acct, err := s.Client.AccountInfo(s.Writer.Address())
-		if errors.Is(err, xrpl.ErrNotFound) {
-			return nil, 0, fmt.Errorf("account %s does not exist on this network yet. Fund it with at least 1.5 XRP and retry", s.Writer.Address())
-		} else if err != nil {
-			return nil, 0, err
-		}
-		items, err := build(acct.Sequence)
-		if err != nil {
-			return nil, 0, err
-		}
-		if len(items) < 2 || len(items) > codec.MaxBatchInner {
-			return nil, 0, fmt.Errorf("a batch carries 2 to %d transactions, not %d", codec.MaxBatchInner, len(items))
-		}
-		// rippled charges the outer base fee, one more base fee for the
-		// batch itself, and each inner transaction's base fee: (n+2) times
-		// the rate. --max-fee caps the rate, as it does for a single
-		// transaction.
-		fee := rate * uint64(len(items)+2)
-		if acct.BalanceDrops < 1_200_000+fee {
-			return nil, 0, fmt.Errorf("account %s holds %d drops; it needs the 1.2 XRP reserve plus fees", s.Writer.Address(), acct.BalanceDrops)
-		}
-		outer := &codec.Tx{Type: codec.TxBatch, Flags: codec.FlagAllOrNothing, Sequence: acct.Sequence, LastLedgerSequence: st.ValidatedLedger + 20, FeeDrops: fee, SigningPubKey: s.Writer.PublicKey(), Account: s.Writer.AccountID()}
-		var hashes []string
-		for _, it := range items {
-			if it.tx.Sequence != acct.Sequence+1+uint32(len(hashes)) {
-				return nil, 0, fmt.Errorf("inner transaction %d has sequence %d, want %d", len(hashes), it.tx.Sequence, acct.Sequence+1+uint32(len(hashes)))
-			}
-			h, err := codec.InnerHash(it.tx)
+	var inner []*codec.Tx
+	var hashes []string // of the inner transactions, which carry no expiry, so every copy has the same ones
+	t := &delivery{what: "batch", tx: "batch",
+		build: func(seq uint32) (uint64, error) {
+			items, err := build(seq)
 			if err != nil {
-				return nil, 0, err
+				return 0, err
 			}
-			hashes = append(hashes, h)
-			outer.Inner = append(outer.Inner, it.tx)
-		}
-		payload, err := codec.SigningPayload(outer)
-		if err != nil {
-			return nil, 0, err
-		}
-		outer.TxnSignature = s.Writer.Sign(payload)
-		blob, err := codec.Serialize(outer, true)
-		if err != nil {
-			return nil, 0, err
-		}
-		hash := codec.Hash(blob)
-		code, err := s.Client.Submit(blob)
-		if err != nil {
-			return nil, 0, err
-		}
-		switch {
-		case code == "tesSUCCESS" || code == "terQUEUED":
-		case code == "tefPAST_SEQ" || code == "terPRE_SEQ":
-			s.Sleep(4 * time.Second)
-			continue
-		default:
-			return nil, 0, fmt.Errorf("submit returned %s for batch %s", code, hash)
-		}
-		for i := 0; i < 45; i++ {
-			s.Sleep(2 * time.Second)
-			rec, err := s.Client.Tx(hash)
-			if err == nil && rec.Validated {
-				if rec.Result != "tesSUCCESS" {
-					return nil, 0, fmt.Errorf("batch %s validated with result %s", hash, rec.Result)
-				}
-				// The outer transaction validating does not mean the inner
-				// ones applied. Under tfAllOrNothing they all did or none
-				// did, and the ledger is the only witness.
-				var recs []xrpl.TxRecord
-				for j, h := range hashes {
-					in, err := s.Client.Tx(h)
-					if err != nil || !in.Validated || in.Result != "tesSUCCESS" {
-						return nil, 0, fmt.Errorf("batch %s validated but inner transaction %d of %d (%s) did not apply; under all-or-nothing nothing from this batch is on the ledger. Retry the backup", hash, j+1, len(hashes), h)
-					}
-					recs = append(recs, *in)
-				}
-				for _, in := range recs {
-					s.Dump.Txs = append(s.Dump.Txs, dump.Tx{Hash: in.Hash, LedgerIndex: in.LedgerIndex, Result: in.Result, TxJSON: in.Raw})
-				}
-				if err := s.saveDump(); err != nil {
-					return nil, 0, err
-				}
-				return recs, rec.LedgerIndex, nil
+			if len(items) < 2 || len(items) > codec.MaxBatchInner {
+				return 0, fmt.Errorf("a batch carries 2 to %d transactions, not %d", codec.MaxBatchInner, len(items))
 			}
-			cur, err := s.Client.ServerInfo()
-			if err == nil && cur.ValidatedLedger > outer.LastLedgerSequence {
-				break // expired; rebuild with fresh sequences
+			inner, hashes = nil, nil
+			for i, it := range items {
+				if want := seq + 1 + uint32(i); it.tx.Sequence != want {
+					return 0, fmt.Errorf("inner transaction %d has sequence %d, want %d", i, it.tx.Sequence, want)
+				}
+				h, err := codec.InnerHash(it.tx)
+				if err != nil {
+					return 0, err
+				}
+				inner, hashes = append(inner, it.tx), append(hashes, h)
 			}
-		}
+			// rippled charges the outer base fee, one more base fee for the
+			// batch itself, and each inner transaction's base fee: (n+2)
+			// times the rate. --max-fee caps the rate, as it does for a
+			// single transaction.
+			return uint64(len(items) + 2), nil
+		},
+		sign: func(seq, last uint32, fee uint64) ([]byte, error) {
+			return s.signed(&codec.Tx{Type: codec.TxBatch, Flags: codec.FlagAllOrNothing, Sequence: seq, LastLedgerSequence: last, FeeDrops: fee, Inner: inner})
+		}}
+	rec, err := s.deliver(t)
+	if err != nil {
+		return nil, 0, err
 	}
-	return nil, 0, errors.New("batch did not validate after 3 attempts")
+	s.nextSeq = t.seq + 1
+	if rec.Result != "tesSUCCESS" {
+		return nil, 0, fmt.Errorf("batch %s validated with result %s", rec.Hash, rec.Result)
+	}
+	recs, err := s.innerRecords(t, rec.Hash, hashes)
+	if err != nil {
+		return nil, 0, err
+	}
+	s.nextSeq += uint32(len(recs))
+	for _, in := range recs {
+		s.Dump.Txs = append(s.Dump.Txs, dump.Tx{Hash: in.Hash, LedgerIndex: in.LedgerIndex, Result: in.Result, TxJSON: in.Raw})
+	}
+	if err := s.saveDump(); err != nil {
+		return nil, 0, err
+	}
+	return recs, rec.LedgerIndex, nil
 }

@@ -430,6 +430,9 @@ type Submitter struct {
 	// anchorSent is the anchor the batched path built, kept to compare
 	// with the DID entry it reads back.
 	anchorSent []byte
+	// nextSeq is the lowest account sequence this run has not used, 0
+	// before its first transaction.
+	nextSeq uint32
 	// confirmed is set once every entry in Dump is the ledger's own answer.
 	confirmed bool
 	// stale and staleDID are what a resumed dump held that this run cannot
@@ -891,70 +894,39 @@ func (s *Submitter) feeRate() (*xrpl.ServerState, uint64, error) {
 	}
 }
 
-// send signs, submits, waits for validation, and records the result.
+// send delivers one transaction and records the result.
 func (s *Submitter) send(tx *codec.Tx) (hash string, ledger uint32, err error) {
-	s.defaults()
-	for attempt := 0; attempt < 3; attempt++ {
-		st, fee, err := s.feeRate()
-		if err != nil {
-			return "", 0, err
-		}
-		acct, err := s.Client.AccountInfo(s.Writer.Address())
-		if errors.Is(err, xrpl.ErrNotFound) {
-			return "", 0, fmt.Errorf("account %s does not exist on this network yet. Fund it with at least 1.5 XRP and retry", s.Writer.Address())
-		} else if err != nil {
-			return "", 0, err
-		}
-		if acct.BalanceDrops < 1_200_000+fee {
-			return "", 0, fmt.Errorf("account %s holds %d drops; it needs the 1.2 XRP reserve plus fees", s.Writer.Address(), acct.BalanceDrops)
-		}
-		tx.Sequence = acct.Sequence
-		tx.LastLedgerSequence = st.ValidatedLedger + 20
-		tx.FeeDrops = fee
-		tx.SigningPubKey = s.Writer.PublicKey()
-		tx.Account = s.Writer.AccountID()
-		payload, err := codec.SigningPayload(tx)
-		if err != nil {
-			return "", 0, err
-		}
-		tx.TxnSignature = s.Writer.Sign(payload)
-		blob, err := codec.Serialize(tx, true)
-		if err != nil {
-			return "", 0, err
-		}
-		hash = codec.Hash(blob)
-		code, err := s.Client.Submit(blob)
-		if err != nil {
-			return "", 0, err
-		}
-		switch {
-		case code == "tesSUCCESS" || code == "terQUEUED":
-		case code == "tefPAST_SEQ" || code == "terPRE_SEQ":
-			s.Sleep(4 * time.Second)
-			continue
-		default:
-			return "", 0, fmt.Errorf("submit returned %s for tx %s", code, hash)
-		}
-		for i := 0; i < 45; i++ {
-			s.Sleep(2 * time.Second)
-			rec, err := s.Client.Tx(hash)
-			if err == nil && rec.Validated {
-				if rec.Result != "tesSUCCESS" {
-					return "", 0, fmt.Errorf("tx %s validated with result %s", hash, rec.Result)
-				}
-				s.Dump.Txs = append(s.Dump.Txs, dump.Tx{Hash: hash, LedgerIndex: rec.LedgerIndex, Result: rec.Result, TxJSON: rec.Raw})
-				if err := s.saveDump(); err != nil {
-					return "", 0, err
-				}
-				return hash, rec.LedgerIndex, nil
-			}
-			cur, err := s.Client.ServerInfo()
-			if err == nil && cur.ValidatedLedger > tx.LastLedgerSequence {
-				break // expired; resubmit with a fresh sequence
-			}
-		}
+	t := &delivery{what: "transaction", tx: "tx",
+		build: func(uint32) (uint64, error) { return 1, nil },
+		sign: func(seq, last uint32, fee uint64) ([]byte, error) {
+			tx.Sequence, tx.LastLedgerSequence, tx.FeeDrops = seq, last, fee
+			return s.signed(tx)
+		}}
+	rec, err := s.deliver(t)
+	if err != nil {
+		return "", 0, err
 	}
-	return "", 0, fmt.Errorf("transaction did not validate after 3 attempts")
+	s.nextSeq = t.seq + 1
+	if rec.Result != "tesSUCCESS" {
+		return "", 0, fmt.Errorf("tx %s validated with result %s", rec.Hash, rec.Result)
+	}
+	s.Dump.Txs = append(s.Dump.Txs, dump.Tx{Hash: rec.Hash, LedgerIndex: rec.LedgerIndex, Result: rec.Result, TxJSON: rec.Raw})
+	if err := s.saveDump(); err != nil {
+		return "", 0, err
+	}
+	return rec.Hash, rec.LedgerIndex, nil
+}
+
+// signed signs tx as the writer account and serializes it.
+func (s *Submitter) signed(tx *codec.Tx) ([]byte, error) {
+	tx.SigningPubKey = s.Writer.PublicKey()
+	tx.Account = s.Writer.AccountID()
+	payload, err := codec.SigningPayload(tx)
+	if err != nil {
+		return nil, err
+	}
+	tx.TxnSignature = s.Writer.Sign(payload)
+	return codec.Serialize(tx, true)
 }
 
 // ErrLastSeq: the next seq would wrap to 0 and sort below every older
