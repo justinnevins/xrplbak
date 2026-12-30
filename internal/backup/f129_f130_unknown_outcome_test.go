@@ -445,6 +445,11 @@ func TestF129EveryExitSaysUnknown(t *testing.T) {
 			f.account = func(_ int, a *xrpl.AccountState) *xrpl.AccountState { a.Sequence = 1; return a }
 			f.submit = func(int, string) string { return "terPRE_SEQ" }
 		},
+		"turned away, sequence used, no trace": func(f *flaky) {
+			f.tx = notFound
+			f.history = func([]xrpl.TxRecord) []xrpl.TxRecord { return nil }
+			f.submit = func(int, string) string { return "tefPAST_SEQ" }
+		},
 		"no money for the second": func(f *flaky) {
 			f.tx = notFound
 			f.account = func(n int, a *xrpl.AccountState) *xrpl.AccountState {
