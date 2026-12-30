@@ -22,6 +22,8 @@ type flaky struct {
 	account  func(n int, a *xrpl.AccountState) *xrpl.AccountState
 	submits  int
 	submit   func(n int, code string) string
+	lost     func(n int) error // the answer to submit n is lost
+	history  func(txs []xrpl.TxRecord) []xrpl.TxRecord
 	still    bool // server_info shows no ledger closing
 }
 
@@ -60,7 +62,29 @@ func (f *flaky) Submit(b []byte) (string, error) {
 	if err == nil && f.submit != nil {
 		code = f.submit(f.submits, code)
 	}
+	if err == nil && f.lost != nil {
+		if e := f.lost(f.submits); e != nil {
+			return "", e
+		}
+	}
 	return code, err
+}
+
+func (f *flaky) AccountTx(a string) ([]xrpl.TxRecord, xrpl.Range, error) {
+	txs, rng, err := f.Ledger.AccountTx(a)
+	if err == nil && f.history != nil {
+		txs = f.history(txs)
+	}
+	return txs, rng, err
+}
+
+// otherWriter lets another program use the account's next sequence.
+func (f *flaky) otherWriter() {
+	for addr, a := range f.Accounts {
+		f.Seq++
+		f.Txs = append(f.Txs, xrpl.TxRecord{Hash: strings.Repeat("0A", 32), LedgerIndex: f.Seq, Validated: true, Result: "tesSUCCESS", Account: addr, TxType: "Payment", Sequence: a.Sequence, Raw: []byte(`{"Fee":0,"other":1}`)})
+		a.Sequence++
+	}
 }
 
 var errDown = errors.New("answered HTTP 503")
@@ -118,7 +142,7 @@ func TestF129FailedLookupsNeverSendTwice(t *testing.T) {
 		if err == nil {
 			t.Fatal("no error although nothing was confirmed")
 		}
-		for _, want := range []string{"outcome is unknown", "503", "may be on the ledger", "xrplbak verify"} {
+		for _, want := range []string{"outcome is unknown", "503", "may be on the ledger", "xrplbak verify", "anchor"} {
 			if !strings.Contains(err.Error(), want) {
 				t.Errorf("the error does not say %q: %v", want, err)
 			}
@@ -249,11 +273,12 @@ func TestF129HeldTransactionLands(t *testing.T) {
 	})
 }
 
-// Somebody else used the sequence and ours is nowhere: that is not a reason
-// to send again without a word.
+// The sequence was used and the server shows nothing that used it: that is
+// not a reason to send again.
 func TestF129SequenceTakenAndNothingFound(t *testing.T) {
 	bothWays(t, func(t *testing.T, f *flaky, run func() error) {
 		f.tx = func(int, *xrpl.TxRecord, error) (*xrpl.TxRecord, error) { return nil, xrpl.ErrNotFound }
+		f.history = func([]xrpl.TxRecord) []xrpl.TxRecord { return nil }
 		err := run()
 		if err == nil || !strings.Contains(err.Error(), "outcome is unknown") || f.submits != 1 || paid(f) != 1 {
 			t.Errorf("err %v, sent %d, paid %d", err, f.submits, paid(f))
@@ -300,6 +325,131 @@ func TestF129SameTransactionAgain(t *testing.T) {
 			t.Errorf("err %v, sent %d, paid %d", err, f.submits, paid(f))
 		}
 	})
+}
+
+// Found in review: with a real expiry, another program may use the sequence.
+// The ledger shows whose transaction it was, so ours is sent again.
+func TestF129AnotherWriterTookTheSequence(t *testing.T) {
+	bothWays(t, func(t *testing.T, f *flaky, run func() error) {
+		f.Expire = 1
+		f.tx = func(n int, rec *xrpl.TxRecord, err error) (*xrpl.TxRecord, error) {
+			if n == 1 {
+				f.otherWriter()
+			}
+			return rec, err
+		}
+		if err := run(); err != nil || f.submits != 2 || paid(f) != 1 {
+			t.Errorf("err %v, sent %d, paid %d", err, f.submits, paid(f))
+		}
+	})
+}
+
+// Found in review: a gateway that repeats a request makes the server answer
+// tefPAST_SEQ or tefALREADY about a transaction that applied.
+func TestF129AppliedButAnsweredAsARepeat(t *testing.T) {
+	for _, code := range []string{"tefPAST_SEQ", "tefALREADY"} {
+		bothWays(t, func(t *testing.T, f *flaky, run func() error) {
+			f.submit = func(n int, c string) string {
+				if n == 1 {
+					return code
+				}
+				return c
+			}
+			if err := run(); err != nil || f.submits != 1 || paid(f) != 1 {
+				t.Errorf("%s: err %v, sent %d, paid %d", code, err, f.submits, paid(f))
+			}
+		})
+	}
+}
+
+// Found in review: every way out with a copy on its way says so.
+func TestF129EveryExitSaysUnknown(t *testing.T) {
+	notFound := func(int, *xrpl.TxRecord, error) (*xrpl.TxRecord, error) { return nil, xrpl.ErrNotFound }
+	for name, setup := range map[string]func(*flaky){
+		"the answer to submit is lost": func(f *flaky) {
+			f.lost = func(int) error { return errDown }
+		},
+		"the second submit is refused": func(f *flaky) {
+			f.tx = notFound
+			f.account = func(_ int, a *xrpl.AccountState) *xrpl.AccountState { a.Sequence = 1; return a }
+			f.submit = func(n int, c string) string {
+				if n == 2 {
+					return "telCAN_NOT_QUEUE_FEE"
+				}
+				return c
+			}
+		},
+		"held three times": func(f *flaky) {
+			f.still, f.tx = true, notFound
+			f.history = func([]xrpl.TxRecord) []xrpl.TxRecord { return nil }
+			f.account = func(_ int, a *xrpl.AccountState) *xrpl.AccountState { a.Sequence = 1; return a }
+			f.submit = func(int, string) string { return "terPRE_SEQ" }
+		},
+		"no money for the second": func(f *flaky) {
+			f.tx = notFound
+			f.account = func(n int, a *xrpl.AccountState) *xrpl.AccountState {
+				a.Sequence = 1
+				if n > 1 {
+					a.BalanceDrops = 5
+				}
+				return a
+			}
+		},
+	} {
+		bothWays(t, func(t *testing.T, f *flaky, run func() error) {
+			setup(f)
+			if err := run(); err == nil || !strings.Contains(err.Error(), "outcome is unknown") || paid(f) != 1 {
+				t.Errorf("%s: err %v, sent %d, paid %d", name, err, f.submits, paid(f))
+			}
+		})
+	}
+}
+
+// Found in review: tx and account_info both lag to the end, and the history
+// of another server shows the transaction. It was called not validated.
+func TestF129HistoryHasTheLastWord(t *testing.T) {
+	bothWays(t, func(t *testing.T, f *flaky, run func() error) {
+		f.account = func(n int, a *xrpl.AccountState) *xrpl.AccountState { a.Sequence = 1; return a }
+		outer := ""
+		f.tx = func(n int, rec *xrpl.TxRecord, err error) (*xrpl.TxRecord, error) {
+			if outer == "" && err == nil {
+				outer = rec.Hash
+			}
+			if rec != nil && rec.Hash == outer {
+				return nil, xrpl.ErrNotFound
+			}
+			return rec, err
+		}
+		if err := run(); err != nil || paid(f) != 1 {
+			t.Errorf("err %v, sent %d, paid %d", err, f.submits, paid(f))
+		}
+	})
+}
+
+// Found in review: after the first transaction of a run, an account answer
+// that still shows its sequence is old. It must not be signed with.
+func TestF129LagBetweenTwoTransactions(t *testing.T) {
+	posix.Need(t)
+	e := newEnv(t)
+	f := &flaky{Ledger: e.ledger}
+	stale := 0
+	f.account = func(n int, a *xrpl.AccountState) *xrpl.AccountState {
+		if n > 1 && stale < 3 {
+			stale++
+			a.Sequence = 1
+		} else {
+			stale = 0
+		}
+		return a
+	}
+	p, err := Build(e.opts(t, 1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := &Submitter{Client: f, Writer: e.writer, Key: e.key, Sleep: func(time.Duration) {}}
+	if err := s.Submit(p); err != nil || f.submits != len(e.ledger.Txs) {
+		t.Errorf("err %v, sent %d, on ledger %d", err, f.submits, len(e.ledger.Txs))
+	}
 }
 
 // batchWith runs one batched backup against a server with this lookup.
