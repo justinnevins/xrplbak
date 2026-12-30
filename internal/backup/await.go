@@ -4,79 +4,159 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/justinnevins/xrplbak/internal/xrpl"
+	"github.com/justinnevins/xrplbak/internal/xrpl/codec"
 )
 
-// polls is how often one attempt asks about a transaction, every pollEvery.
-// innerMisses is how many "not found" answers in a row it takes before an
-// inner transaction of a validated batch counts as missing: a public
-// address can be several servers, and one of them may lag.
 const (
-	polls       = 45
-	pollEvery   = 2 * time.Second
+	// attempts is how many copies of one transaction are signed at most.
+	attempts = 3
+	// polls is how often one wait asks, every pollEvery.
+	polls     = 45
+	pollEvery = 2 * time.Second
+	// historyEvery is how many polls pass between two readings of the
+	// account's history, which is a larger answer than one transaction.
+	historyEvery = 5
+	// innerMisses is how many "not found" answers in a row it takes before
+	// an inner transaction of a validated batch may count as missing: a
+	// public address can be several servers, and one of them may lag.
 	innerMisses = 5
+	// signLedgers is how many ledgers a signed copy stays valid.
+	signLedgers = 20
 )
 
-// sent is what one send has handed to the server so far. Every copy carries
-// the same account sequence, so the ledger can take only one of them: that,
-// and not any answer about expiry, is what keeps a retry from paying twice
-// (F-129).
-type sent struct {
-	what   string // "tx" or "batch", for messages
-	hashes []string
-	seq    uint32
-	last   uint32 // the newest copy's LastLedgerSequence
+// delivery takes one transaction, or one batch, to the ledger once.
+//
+// The account's sequence is what keeps a retry from paying twice (F-129):
+// every copy carries the same one, so the ledger can take only one of them.
+// A new sequence is used only after the ledger showed that another
+// transaction used the old one. No other answer proves that a copy is dead:
+// a lookup can fail, and a server can lag behind the one that took the copy.
+type delivery struct {
+	what string // "transaction" or "batch", for messages
+	tx   string // "tx" or "batch", for messages
+	// build prepares the content for an account sequence and returns how
+	// many times the fee rate it pays. It is not called again while a copy
+	// may still land.
+	build func(seq uint32) (rates uint64, err error)
+	// sign returns the signed copy.
+	sign func(seq, last uint32, fee uint64) ([]byte, error)
+
+	hashes []string // every copy handed to the server
+	seq    uint32   // the sequence they carry
+	last   uint32   // the newest LastLedgerSequence of a copy that may be waiting to validate, 0 when all were turned away
 }
 
-func (t *sent) add(hash string, seq, last uint32) {
-	if !slices.Contains(t.hashes, hash) {
-		t.hashes = append(t.hashes, hash)
-	}
-	t.seq, t.last = seq, last
+// unknown is the error for a copy that may or may not have landed.
+func (t *delivery) unknown(why any) error {
+	return fmt.Errorf("%s %s was sent, but its outcome is unknown: %v. It may be on the ledger. When the server answers again, run \"xrplbak verify\". If it shows this backup and its anchor, nothing is left to do. If not, run the same command again", t.tx, t.hashes[len(t.hashes)-1], why)
 }
 
-// unknown is the error for a transaction that may or may not have landed.
-func (t *sent) unknown(why string) error {
-	return fmt.Errorf("%s %s was sent, but its outcome is unknown: %s. It may be on the ledger. When the server answers again, run \"xrplbak verify\": if it shows this backup, nothing is left to do. If not, run the same command again", t.what, t.hashes[len(t.hashes)-1], why)
-}
-
-// before decides whether an attempt may send, given the account's sequence.
-// When an earlier copy was sent and the sequence moved past it, that copy or
-// somebody else's transaction used it. Then nothing more is sent: the
-// earlier copy is found, and returned, or its outcome is unknown.
-func (s *Submitter) before(t *sent, seq uint32) (*xrpl.TxRecord, error) {
-	if len(t.hashes) == 0 || seq <= t.seq {
-		return nil, nil
-	}
-	rec, err := s.await(t, true)
-	if rec == nil && err == nil {
-		err = t.unknown("the account's sequence moved past it, but the server does not find it")
-	}
-	return rec, err
-}
-
-// lastLook runs after the last attempt. An attempt that was turned away with
-// tefPAST_SEQ may have met an earlier copy that landed after all.
-func (s *Submitter) lastLook(t *sent) (*xrpl.TxRecord, error) {
+// stop ends the run with err: as it is when nothing was sent, as an unknown
+// outcome when a copy is on its way.
+func (t *delivery) stop(err error) error {
 	if len(t.hashes) == 0 {
-		return nil, nil
+		return err
 	}
-	acct, err := s.Client.AccountInfo(s.Writer.Address())
-	if err != nil {
-		return nil, t.unknown(err.Error())
-	}
-	return s.before(t, acct.Sequence)
+	return t.unknown(err)
 }
 
-// await polls until a sent copy validates. It returns nil and no error when
-// the server says that none is on the ledger, after the last ledger that
-// could hold one or after the last poll. A lookup that fails says nothing:
-// when the last one failed, the outcome is unknown, and that is an error.
-// With landed set, the account's sequence says that a copy landed, so "not
-// found" past the last ledger means a server that lags, and it polls on.
-func (s *Submitter) await(t *sent, landed bool) (*xrpl.TxRecord, error) {
+// deliver signs, submits and waits until a copy validates. It returns that
+// copy's record, whatever its result.
+func (s *Submitter) deliver(t *delivery) (*xrpl.TxRecord, error) {
+	s.defaults()
+	var rates uint64
+	for attempt := 0; attempt < attempts; attempt++ {
+		st, rate, err := s.feeRate()
+		if err != nil {
+			return nil, t.stop(err)
+		}
+		acct, err := s.account(max(s.nextSeq, t.seq))
+		if err != nil {
+			return nil, t.stop(err)
+		}
+		if len(t.hashes) > 0 && acct.Sequence > t.seq {
+			if rec, err := s.settle(t, true); rec != nil || err != nil {
+				return rec, err
+			}
+			t.hashes, t.last = nil, 0 // another program used the sequence
+		}
+		if len(t.hashes) == 0 {
+			t.seq = acct.Sequence
+			if rates, err = t.build(t.seq); err != nil {
+				return nil, err
+			}
+		}
+		fee := rate * rates
+		if acct.BalanceDrops < 1_200_000+fee {
+			return nil, t.stop(fmt.Errorf("account %s holds %d drops; it needs the 1.2 XRP reserve plus fees", s.Writer.Address(), acct.BalanceDrops))
+		}
+		last := st.ValidatedLedger + signLedgers
+		blob, err := t.sign(t.seq, last, fee)
+		if err != nil {
+			return nil, t.stop(err)
+		}
+		hash, first := codec.Hash(blob), len(t.hashes) == 0
+		if !slices.Contains(t.hashes, hash) {
+			t.hashes = append(t.hashes, hash)
+		}
+		code, err := s.Client.Submit(blob)
+		if err != nil {
+			return nil, t.unknown(err)
+		}
+		switch code {
+		case "tesSUCCESS", "terQUEUED", "tefALREADY": // the last: the server has this very copy
+			t.last = max(t.last, last)
+		case "terPRE_SEQ": // the server may hold it and apply it later
+			t.last = max(t.last, last)
+			s.Sleep(4 * time.Second)
+			continue
+		case "tefPAST_SEQ": // used, by another program or by a copy that a gateway repeated
+			s.Sleep(4 * time.Second)
+			continue
+		default:
+			err := fmt.Errorf("submit returned %s for %s %s", code, t.tx, hash)
+			if first {
+				return nil, err
+			}
+			return nil, t.unknown(err)
+		}
+		if rec, err := s.await(t); rec != nil || err != nil {
+			return rec, err
+		}
+	}
+	return s.lastLook(t)
+}
+
+// account reads the writer account. An answer below floor, a sequence this
+// run has already used or signed with, comes from a server that lags, and
+// is asked for again.
+func (s *Submitter) account(floor uint32) (*xrpl.AccountState, error) {
+	for i := 0; ; i++ {
+		acct, err := s.Client.AccountInfo(s.Writer.Address())
+		if errors.Is(err, xrpl.ErrNotFound) {
+			return nil, fmt.Errorf("account %s does not exist on this network yet. Fund it with at least 1.5 XRP and retry", s.Writer.Address())
+		} else if err != nil {
+			return nil, err
+		}
+		if acct.Sequence >= floor {
+			return acct, nil
+		}
+		if i == polls {
+			return nil, fmt.Errorf("the server lags: it shows account sequence %d, and this run is at %d", acct.Sequence, floor)
+		}
+		s.Sleep(pollEvery)
+	}
+}
+
+// await polls until a copy validates. It returns nil and no error when the
+// server does not find one after the last ledger that could hold it, or
+// after the last poll. That is enough to send another copy, not to say that
+// none landed. When the last lookup failed, the outcome is unknown.
+func (s *Submitter) await(t *delivery) (*xrpl.TxRecord, error) {
 	var err error
 	for i := 0; i < polls; i++ {
 		s.Sleep(pollEvery)
@@ -85,19 +165,89 @@ func (s *Submitter) await(t *sent, landed bool) (*xrpl.TxRecord, error) {
 			return rec, nil
 		}
 		cur, infoErr := s.Client.ServerInfo()
-		if !landed && err == nil && infoErr == nil && cur.ValidatedLedger > t.last {
+		if err == nil && infoErr == nil && cur.ValidatedLedger > t.last {
 			return nil, nil
 		}
 	}
 	if err != nil {
-		return nil, t.unknown(err.Error())
+		return nil, t.unknown(err)
 	}
 	return nil, nil
 }
 
+// lastLook decides what to say after the last attempt.
+func (s *Submitter) lastLook(t *delivery) (*xrpl.TxRecord, error) {
+	acct, err := s.account(t.seq)
+	if err != nil {
+		return nil, t.unknown(err)
+	}
+	// Turned away every time, and the sequence is still unused.
+	if used := acct.Sequence > t.seq; used || t.last > 0 {
+		if rec, err := s.settle(t, used); rec != nil || err != nil {
+			return rec, err
+		}
+	}
+	return nil, fmt.Errorf("%s did not validate after %d attempts", t.what, attempts)
+}
+
+// settle finds out from the ledger what became of the copies. It returns
+// the one that validated, or nil and no error when none can any more: the
+// account's history shows another transaction with their sequence, or shows
+// none and reaches past their last ledger. used says that the account's
+// sequence has moved past theirs; then a history without a transaction for
+// it is not the whole history. Anything else is an unknown outcome.
+func (s *Submitter) settle(t *delivery, used bool) (*xrpl.TxRecord, error) {
+	why := errors.New("the server does not show which transaction used the account's sequence")
+	if !used {
+		why = errors.New("it may still validate")
+	}
+	for i := 0; i < polls; i++ {
+		s.Sleep(pollEvery)
+		rec, err := s.lookUp(t)
+		if rec != nil {
+			return rec, nil
+		}
+		if err != nil {
+			why = err
+		}
+		if i%historyEvery != 0 {
+			continue
+		}
+		txs, rng, err := s.Client.AccountTx(s.Writer.Address())
+		if err != nil {
+			why = err
+			continue
+		}
+		for _, tx := range txs {
+			if tx.Account != s.Writer.Address() || tx.Sequence != t.seq {
+				continue
+			}
+			if h := t.copyOf(tx.Hash); h != "" {
+				tx.Hash = h
+				return &tx, nil
+			}
+			return nil, nil
+		}
+		if !used && rng.Max > int64(t.last) {
+			return nil, nil
+		}
+	}
+	return nil, t.unknown(why)
+}
+
+// copyOf returns the copy with this hash, or "".
+func (t *delivery) copyOf(hash string) string {
+	for _, h := range t.hashes {
+		if strings.EqualFold(h, hash) {
+			return h
+		}
+	}
+	return ""
+}
+
 // lookUp asks once about every copy and returns the validated one. An error
 // means that no copy was found and at least one answer is missing.
-func (s *Submitter) lookUp(t *sent) (*xrpl.TxRecord, error) {
+func (s *Submitter) lookUp(t *delivery) (*xrpl.TxRecord, error) {
 	var missing error
 	for _, h := range t.hashes {
 		rec, err := s.Client.Tx(h)
@@ -117,7 +267,7 @@ func (s *Submitter) lookUp(t *sent) (*xrpl.TxRecord, error) {
 // transaction validated with success. That does not mean the inner ones
 // applied. Under tfAllOrNothing they all did or none did, and the ledger is
 // the only witness: a failed lookup is not an answer (F-130).
-func (s *Submitter) innerRecords(t *sent, outer string, hashes []string) ([]xrpl.TxRecord, error) {
+func (s *Submitter) innerRecords(t *delivery, outer string, hashes []string) ([]xrpl.TxRecord, error) {
 	var recs []xrpl.TxRecord
 	for j, h := range hashes {
 		notApplied := fmt.Errorf("batch %s validated but inner transaction %d of %d (%s) did not apply; under all-or-nothing nothing from this batch is on the ledger. Retry the backup", outer, j+1, len(hashes), h)

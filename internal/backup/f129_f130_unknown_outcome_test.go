@@ -2,6 +2,9 @@ package backup
 
 import (
 	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -100,8 +103,8 @@ func bothWays(t *testing.T, check func(t *testing.T, f *flaky, run func() error)
 		s := &Submitter{Client: f, Writer: e.writer, Key: e.key, Sleep: func(time.Duration) {}}
 		check(t, f, func() error {
 			hash, _, err := s.send(&codec.Tx{Type: codec.TxAccountSet, Memos: []codec.Memo{{Data: []byte("x")}}})
-			if err == nil && (len(s.Dump.Txs) != 1 || s.Dump.Txs[0].Hash != hash || e.ledger.Txs[0].Hash != hash) {
-				t.Errorf("send returned %s, the dump holds %d entries, the ledger %s", hash, len(s.Dump.Txs), e.ledger.Txs[0].Hash)
+			if last := e.ledger.Txs; err == nil && (len(s.Dump.Txs) != 1 || s.Dump.Txs[0].Hash != hash || last[len(last)-1].Hash != hash) {
+				t.Errorf("send returned %s, the dump holds %d entries, the ledger %s", hash, len(s.Dump.Txs), last[len(last)-1].Hash)
 			}
 			return err
 		})
@@ -430,25 +433,39 @@ func TestF129HistoryHasTheLastWord(t *testing.T) {
 // that still shows its sequence is old. It must not be signed with.
 func TestF129LagBetweenTwoTransactions(t *testing.T) {
 	posix.Need(t)
-	e := newEnv(t)
-	f := &flaky{Ledger: e.ledger}
-	stale := 0
-	f.account = func(n int, a *xrpl.AccountState) *xrpl.AccountState {
-		if n > 1 && stale < 3 {
-			stale++
-			a.Sequence = 1
-		} else {
-			stale = 0
+	for _, batch := range []bool{false, true} {
+		e := newEnv(t)
+		e.ledger.Batch = batch
+		f := &flaky{Ledger: e.ledger}
+		// Every new sequence is first answered with the one before it: in a
+		// batched run that is the last inner transaction's.
+		seen, stale := uint32(1), 0
+		f.account = func(_ int, a *xrpl.AccountState) *xrpl.AccountState {
+			if a.Sequence > seen && stale < 3 {
+				stale++
+				a.Sequence--
+				return a
+			}
+			seen, stale = a.Sequence, 0
+			return a
 		}
-		return a
-	}
-	p, err := Build(e.opts(t, 1))
-	if err != nil {
-		t.Fatal(err)
-	}
-	s := &Submitter{Client: f, Writer: e.writer, Key: e.key, Sleep: func(time.Duration) {}}
-	if err := s.Submit(p); err != nil || f.submits != len(e.ledger.Txs) {
-		t.Errorf("err %v, sent %d, on ledger %d", err, f.submits, len(e.ledger.Txs))
+		o := e.opts(t, 1)
+		for i := 0; i < 30; i++ { // a manifest too large for one batch
+			p := filepath.Join(e.dir, fmt.Sprintf("include-with-a-fairly-long-descriptive-name-%04d.conf", i))
+			if err := os.WriteFile(p, []byte(fmt.Sprintf("v=%d\n", i)), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			o.Includes = append(o.Includes, p)
+		}
+		p, err := Build(o)
+		if err != nil {
+			t.Fatal(err)
+		}
+		s := &Submitter{Client: f, Writer: e.writer, Key: e.key, Batch: batch, Sleep: func(time.Duration) {}}
+		err = s.Submit(p)
+		if err != nil || f.submits != paid(f) || f.submits < 2 {
+			t.Errorf("batch %v: err %v, sent %d, paid %d", batch, err, f.submits, paid(f))
+		}
 	}
 }
 
